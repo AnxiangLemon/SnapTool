@@ -1250,6 +1250,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     g_scrollSession = std::make_unique<snap::ScrollCaptureSession>(hInst);
     g_overlay = std::make_unique<snap::CaptureOverlay>(hInst, g_scrollSession.get());
+    snap::g_notifyCallback = [](const wchar_t* msg) {
+        if (msg && g_hostWnd) ShowTrayBalloon(kAppTitle, msg);
+    };
     AddTrayIcon();
 
     bool hkOk = ApplyHotkey(g_preferredHotkey, false, false);

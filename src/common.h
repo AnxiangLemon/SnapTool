@@ -615,6 +615,87 @@ inline std::unique_ptr<Gdiplus::Bitmap> CreateBitmapFromClipboard(HWND owner) {
     return result;
 }
 
+using NotifyCallback = void(*)(const wchar_t* msg);
+inline NotifyCallback g_notifyCallback = nullptr;
+
+inline void NotifyUser(const std::wstring& msg) {
+    if (g_notifyCallback && !msg.empty()) {
+        g_notifyCallback(msg.c_str());
+    }
+}
+
+inline std::wstring GetAppConfigPath() {
+    wchar_t base[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, base)) && base[0] != L'\0') {
+        std::wstring dir = std::wstring(base) + L"\\SnapTool";
+        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+        return dir + L"\\config.ini";
+    }
+    wchar_t exePath[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+        std::wstring p(exePath);
+        size_t pos = p.find_last_of(L"\\/");
+        if (pos != std::wstring::npos) {
+            return p.substr(0, pos + 1) + L"SnapTool.ini";
+        }
+    }
+    return L".\\SnapTool.ini";
+}
+
+inline std::wstring GetLastSaveDir() {
+    wchar_t saved[MAX_PATH] = {};
+    std::wstring cfg = GetAppConfigPath();
+    GetPrivateProfileStringW(L"Settings", L"LastSaveDir", L"", saved, _countof(saved), cfg.c_str());
+    if (saved[0] != L'\0') {
+        DWORD attr = GetFileAttributesW(saved);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            return saved;
+        }
+    }
+    wchar_t desktop[MAX_PATH] = {};
+    SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, desktop);
+    return desktop;
+}
+
+inline void SetLastSaveDir(const std::wstring& dir) {
+    if (dir.empty()) return;
+    DWORD attr = GetFileAttributesW(dir.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return;
+    std::wstring cfg = GetAppConfigPath();
+    WritePrivateProfileStringW(L"Settings", L"LastSaveDir", dir.c_str(), cfg.c_str());
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, cfg.c_str());
+}
+
+inline bool QuickSaveGdipBitmap(Gdiplus::Bitmap* bmp, std::wstring& outPath) {
+    outPath.clear();
+    if (!bmp) return false;
+    CLSID clsid = {};
+    if (!GetEncoderClsid(L"image/png", &clsid)) return false;
+
+    std::wstring dir = GetLastSaveDir();
+    if (dir.empty()) return false;
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
+
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    wchar_t baseName[64] = {};
+    swprintf_s(baseName, L"Screenshot_%04d%02d%02d_%02d%02d%02d",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+
+    std::wstring candidate = dir + L"\\" + baseName + L".png";
+    for (int seq = 1; seq <= 99 && GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES; ++seq) {
+        wchar_t suffixed[80] = {};
+        swprintf_s(suffixed, L"%s_%d.png", baseName, seq);
+        candidate = dir + L"\\" + suffixed;
+    }
+
+    if (bmp->Save(candidate.c_str(), &clsid, nullptr) != Gdiplus::Ok) {
+        return false;
+    }
+    outPath = std::move(candidate);
+    return true;
+}
+
 inline bool SaveGdipBitmapWithDialog(HWND owner, Gdiplus::Bitmap* bmp) {
     if (!bmp) return false;
 
@@ -624,8 +705,7 @@ inline bool SaveGdipBitmapWithDialog(HWND owner, Gdiplus::Bitmap* bmp) {
     swprintf_s(fileName, L"Screenshot_%04d%02d%02d_%02d%02d%02d.png",
                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
 
-    wchar_t initDir[MAX_PATH] = {};
-    SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, initDir);
+    std::wstring initDir = GetLastSaveDir();
 
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
@@ -633,7 +713,7 @@ inline bool SaveGdipBitmapWithDialog(HWND owner, Gdiplus::Bitmap* bmp) {
     ofn.lpstrFilter = L"PNG 无损图片 (*.png)\0*.png\0JPEG 图片 (*.jpg)\0*.jpg\0BMP 位图 (*.bmp)\0*.bmp\0";
     ofn.lpstrFile = fileName;
     ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrInitialDir = initDir;
+    ofn.lpstrInitialDir = initDir.empty() ? nullptr : initDir.c_str();
     ofn.lpstrDefExt = L"png";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
@@ -648,6 +728,7 @@ inline bool SaveGdipBitmapWithDialog(HWND owner, Gdiplus::Bitmap* bmp) {
     }
 
     CLSID clsid = {};
+    bool ok = false;
     if (ext == L".jpg" || ext == L".jpeg") {
         if (!GetEncoderClsid(L"image/jpeg", &clsid)) return false;
         Gdiplus::EncoderParameters ep = {};
@@ -657,14 +738,22 @@ inline bool SaveGdipBitmapWithDialog(HWND owner, Gdiplus::Bitmap* bmp) {
         ep.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
         ep.Parameter[0].NumberOfValues = 1;
         ep.Parameter[0].Value = &quality;
-        return bmp->Save(path.c_str(), &clsid, &ep) == Gdiplus::Ok;
+        ok = (bmp->Save(path.c_str(), &clsid, &ep) == Gdiplus::Ok);
     } else if (ext == L".bmp") {
         if (!GetEncoderClsid(L"image/bmp", &clsid)) return false;
-        return bmp->Save(path.c_str(), &clsid, nullptr) == Gdiplus::Ok;
+        ok = (bmp->Save(path.c_str(), &clsid, nullptr) == Gdiplus::Ok);
     } else {
         if (!GetEncoderClsid(L"image/png", &clsid)) return false;
-        return bmp->Save(path.c_str(), &clsid, nullptr) == Gdiplus::Ok;
+        ok = (bmp->Save(path.c_str(), &clsid, nullptr) == Gdiplus::Ok);
     }
+
+    if (ok) {
+        size_t slash = path.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            SetLastSaveDir(path.substr(0, slash));
+        }
+    }
+    return ok;
 }
 
 // ============================================================

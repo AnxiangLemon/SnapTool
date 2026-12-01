@@ -287,7 +287,16 @@ private:
                     }
                     return 0;
                 } else if (ctrl && wParam == 'S') {
-                    SaveGdipBitmapWithDialog(m_hwnd, m_bmp.get());
+                    bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    if (shift) {
+                        std::wstring savedPath;
+                        if (QuickSaveGdipBitmap(m_bmp.get(), savedPath)) {
+                            FlashCopyFeedback();
+                            NotifyUser(L"已快速保存到：" + savedPath);
+                        }
+                    } else {
+                        SaveGdipBitmapWithDialog(m_hwnd, m_bmp.get());
+                    }
                     return 0;
                 }
                 break;

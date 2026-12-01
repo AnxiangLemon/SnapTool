@@ -447,6 +447,22 @@ private:
         Close();
     }
 
+    void ActionQuickSaveAndFinish() {
+        CommitTextEdit();
+        if (m_phase != Phase::Editing || RectWidth(m_selRect) <= 0 || RectHeight(m_selRect) <= 0) return;
+        auto bmp = RenderFinalBitmap(m_screen, m_selRect, m_annotations);
+        if (!bmp) return;
+        std::wstring savedPath;
+        if (QuickSaveGdipBitmap(bmp.get(), savedPath)) {
+            Close();
+            NotifyUser(L"已快速保存到：" + savedPath);
+        } else {
+            m_toastText = L"快速保存失败，请尝试 Ctrl+S 手动另存为";
+            SetTimer(m_hwnd, 2, 1800, nullptr);
+            Redraw();
+        }
+    }
+
     void ActionSaveAndFinish() {
         CommitTextEdit();
         if (m_phase != Phase::Editing || RectWidth(m_selRect) <= 0 || RectHeight(m_selRect) <= 0) return;
@@ -1300,7 +1316,10 @@ private:
                     return 0;
                 }
                 if (ctrl && wParam == 'S') {
-                    if (m_phase == Phase::Editing) ActionSaveAndFinish();
+                    if (m_phase == Phase::Editing) {
+                        if (shift) ActionQuickSaveAndFinish();
+                        else ActionSaveAndFinish();
+                    }
                     return 0;
                 }
                 if (wParam == 'C' && !ctrl && m_phase == Phase::Hovering) {
