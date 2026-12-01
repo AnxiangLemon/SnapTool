@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "ocr.h"
 #include "renderer.h"
 #include "pin_window.h"
 #include "scroll_capture.h"
@@ -215,7 +216,7 @@ private:
         if (m_phase != Phase::Editing) return;
 
         struct Def { ToolbarAction act; const wchar_t* tip; bool sep; };
-        static constexpr Def kDefs[] = {
+        std::vector<Def> defs = {
             { ToolbarAction::ToolRect,      L"矩形",                 false },
             { ToolbarAction::ToolEllipse,   L"椭圆",                 false },
             { ToolbarAction::ToolArrow,     L"箭头",                 false },
@@ -227,11 +228,14 @@ private:
             { ToolbarAction::Undo,          L"撤销 (Ctrl+Z)",        false },
             { ToolbarAction::Redo,          L"重做 (Ctrl+Y)",        true  },
             { ToolbarAction::ScrollCapture, L"长截图 (L)",           false },
-            { ToolbarAction::Pin,           L"贴到桌面 (T)",         false },
-            { ToolbarAction::Save,          L"保存图片 (Ctrl+S)",    false },
-            { ToolbarAction::Cancel,        L"取消 (Esc)",           false },
-            { ToolbarAction::CopyDone,      L"完成并复制 (Enter)",   false },
         };
+        if (IsNativeOcrAvailable()) {
+            defs.push_back({ ToolbarAction::Ocr, L"文字识别 OCR (O)", false });
+        }
+        defs.push_back({ ToolbarAction::Pin,      L"贴到桌面 (T)",         false });
+        defs.push_back({ ToolbarAction::Save,     L"保存图片 (Ctrl+S)",    false });
+        defs.push_back({ ToolbarAction::Cancel,   L"取消 (Esc)",           false });
+        defs.push_back({ ToolbarAction::CopyDone, L"完成并复制 (Enter)",   false });
 
         int btnW = static_cast<int>(32 * m_scale);
         int btnH = static_cast<int>(30 * m_scale);
@@ -241,9 +245,9 @@ private:
         int sepW = static_cast<int>(10 * m_scale);
 
         int totalW = padX * 2;
-        for (size_t i = 0; i < _countof(kDefs); ++i) {
+        for (size_t i = 0; i < defs.size(); ++i) {
             totalW += btnW;
-            if (i + 1 < _countof(kDefs)) totalW += kDefs[i].sep ? sepW : gap;
+            if (i + 1 < defs.size()) totalW += defs[i].sep ? sepW : gap;
         }
         int barH = btnH + padY * 2;
 
@@ -270,14 +274,14 @@ private:
 
         m_toolbarRect = { bx, by, bx + totalW, by + barH };
         int cx = bx + padX;
-        for (size_t i = 0; i < _countof(kDefs); ++i) {
+        for (size_t i = 0; i < defs.size(); ++i) {
             ToolbarBtn tb;
-            tb.action = kDefs[i].act;
-            tb.tooltip = kDefs[i].tip;
-            tb.isSeparatorAfter = kDefs[i].sep;
+            tb.action = defs[i].act;
+            tb.tooltip = defs[i].tip;
+            tb.isSeparatorAfter = defs[i].sep;
             tb.rect = { cx, by + padY, cx + btnW, by + padY + btnH };
             m_toolbarBtns.push_back(tb);
-            cx += btnW + (kDefs[i].sep ? sepW : gap);
+            cx += btnW + (defs[i].sep ? sepW : gap);
         }
 
         // 二级属性栏（粗细/字号 + 颜色）
@@ -481,6 +485,30 @@ private:
         }
     }
 
+    void ActionOcrAndFinish() {
+        CommitTextEdit();
+        if (m_phase != Phase::Editing || RectWidth(m_selRect) <= 0 || RectHeight(m_selRect) <= 0) return;
+        if (!IsNativeOcrAvailable()) {
+            m_toastText = L"当前系统不支持内置 OCR 文字识别";
+            SetTimer(m_hwnd, 2, 1800, nullptr);
+            Redraw();
+            return;
+        }
+        auto bmp = RenderFinalBitmap(m_screen, m_selRect, m_annotations);
+        if (!bmp) return;
+        std::wstring text;
+        if (RecognizeBitmapText(bmp.get(), text) && !text.empty()) {
+            CopyTextToClipboard(m_hwnd, text);
+            Close();
+            std::wstring preview = text.size() > 60 ? (text.substr(0, 60) + L"...") : text;
+            NotifyUser(L"OCR 识别成功（已复制到剪贴板）：\n" + preview);
+        } else {
+            m_toastText = L"未识别到文字，请尝试放大选区或更换区域";
+            SetTimer(m_hwnd, 2, 1800, nullptr);
+            Redraw();
+        }
+    }
+
     void ActionPinAndFinish() {
         CommitTextEdit();
         if (m_phase != Phase::Editing || RectWidth(m_selRect) <= 0 || RectHeight(m_selRect) <= 0) return;
@@ -549,6 +577,7 @@ private:
             case ToolbarAction::Undo:          ActionUndo(); break;
             case ToolbarAction::Redo:          ActionRedo(); break;
             case ToolbarAction::ScrollCapture: ActionStartScrollCapture(); break;
+            case ToolbarAction::Ocr:           ActionOcrAndFinish(); break;
             case ToolbarAction::Pin:           ActionPinAndFinish(); break;
             case ToolbarAction::Save:          ActionSaveAndFinish(); break;
             case ToolbarAction::Cancel:        Close(); break;
@@ -1342,6 +1371,10 @@ private:
                     m_toastText = std::wstring(L"已复制色值 ") + colorStr + L" 到剪贴板";
                     SetTimer(m_hwnd, 2, 1500, nullptr);
                     Redraw();
+                    return 0;
+                }
+                if (wParam == 'O' && !ctrl && m_phase == Phase::Editing && !m_textEdit && IsNativeOcrAvailable()) {
+                    ActionOcrAndFinish();
                     return 0;
                 }
                 if (wParam == 'T' && !ctrl && m_phase == Phase::Editing && !m_textEdit) {

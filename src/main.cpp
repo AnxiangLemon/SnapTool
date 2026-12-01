@@ -938,6 +938,16 @@ int RunSelfTest(HINSTANCE hInst) {
         if (!snap::CopyTextToClipboard(nullptr, L"SnapTool 剪贴板文字贴图自测\n第二行测试")) return 21;
         auto fromText = snap::CreateBitmapFromClipboard(nullptr);
         if (!fromText || fromText->GetWidth() < 120 || fromText->GetHeight() < 48) return 22;
+
+        // 测试 Windows 原生离线 OCR（仅当当前系统支持时验证，Win7/Server 自动跳过不报错）
+        if (snap::IsNativeOcrAvailable()) {
+            auto ocrBmp = snap::RenderTextCardBitmap(L"SnapTool OCR 2026");
+            std::wstring ocrText;
+            if (!ocrBmp || !snap::RecognizeBitmapText(ocrBmp.get(), ocrText)) return 23;
+            if (ocrText.find(L"2026") == std::wstring::npos && ocrText.find(L"OCR") == std::wstring::npos) {
+                return 24;
+            }
+        }
     }
 
     // 测试贴图创建与立即销毁

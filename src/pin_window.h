@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "ocr.h"
 #include "renderer.h"
 
 namespace snap {
@@ -107,6 +108,7 @@ private:
     enum : UINT {
         IDM_PIN_COPY = 3001,
         IDM_PIN_SAVE = 3002,
+        IDM_PIN_OCR = 3008,
         IDM_PIN_RESET_SCALE = 3003,
         IDM_PIN_TOGGLE_ALPHA = 3004,
         IDM_PIN_CLICK_THROUGH = 3007,
@@ -175,6 +177,9 @@ private:
         HMENU hMenu = CreatePopupMenu();
         AppendMenuW(hMenu, MF_STRING, IDM_PIN_COPY, L"复制图片 (Ctrl+C / 双击)");
         AppendMenuW(hMenu, MF_STRING, IDM_PIN_SAVE, L"另存为图片 (Ctrl+S)");
+        if (IsNativeOcrAvailable()) {
+            AppendMenuW(hMenu, MF_STRING, IDM_PIN_OCR, L"识别文字 (OCR)");
+        }
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         wchar_t scaleText[64] = {};
         swprintf_s(scaleText, L"恢复原始大小 (当前 %d%%)", static_cast<int>(std::round(m_scale * 100.0f)));
@@ -348,6 +353,16 @@ private:
                     }
                 } else if (cmd == IDM_PIN_SAVE) {
                     SaveGdipBitmapWithDialog(m_hwnd, m_bmp.get());
+                } else if (cmd == IDM_PIN_OCR) {
+                    std::wstring text;
+                    if (RecognizeBitmapText(m_bmp.get(), text) && !text.empty()) {
+                        CopyTextToClipboard(m_hwnd, text);
+                        FlashCopyFeedback();
+                        std::wstring preview = text.size() > 60 ? (text.substr(0, 60) + L"...") : text;
+                        NotifyUser(L"OCR 识别成功（已复制到剪贴板）：\n" + preview);
+                    } else {
+                        NotifyUser(L"未识别到文字。");
+                    }
                 } else if (cmd == IDM_PIN_RESET_SCALE) {
                     RECT wr;
                     GetWindowRect(m_hwnd, &wr);

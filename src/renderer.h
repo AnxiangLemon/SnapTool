@@ -381,6 +381,7 @@ enum class ToolbarAction {
     Undo,
     Redo,
     ScrollCapture,
+    Ocr,
     Pin,
     Save,
     Cancel,
@@ -478,6 +479,22 @@ inline void DrawToolbarIcon(Gdiplus::Graphics& g, ToolbarAction act,
             g.DrawLine(&pen, cx, cy - 3.5f * s, cx, cy + 3.8f * s);
             g.DrawLine(&pen, cx, cy + 3.8f * s, cx - 3.0f * s, cy + 0.8f * s);
             g.DrawLine(&pen, cx, cy + 3.8f * s, cx + 3.0f * s, cy + 0.8f * s);
+            break;
+        }
+        case ToolbarAction::Ocr: {
+            // OCR 图标：四角取景框 + 居中横线文本
+            float d = 6.5f * s;
+            float arm = 3.2f * s;
+            g.DrawLine(&pen, cx - d, cy - d + arm, cx - d, cy - d);
+            g.DrawLine(&pen, cx - d, cy - d, cx - d + arm, cy - d);
+            g.DrawLine(&pen, cx + d - arm, cy - d, cx + d, cy - d);
+            g.DrawLine(&pen, cx + d, cy - d, cx + d, cy - d + arm);
+            g.DrawLine(&pen, cx - d, cy + d - arm, cx - d, cy + d);
+            g.DrawLine(&pen, cx - d, cy + d, cx - d + arm, cy + d);
+            g.DrawLine(&pen, cx + d - arm, cy + d, cx + d, cy + d);
+            g.DrawLine(&pen, cx + d, cy + d, cx + d, cy + d - arm);
+            g.DrawLine(&pen, cx - 3.2f * s, cy - 2.0f * s, cx + 3.2f * s, cy - 2.0f * s);
+            g.DrawLine(&pen, cx - 3.2f * s, cy + 2.0f * s, cx + 1.8f * s, cy + 2.0f * s);
             break;
         }
         case ToolbarAction::Pin: {
