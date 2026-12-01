@@ -14,6 +14,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 
+#include "resource.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -25,8 +27,23 @@
 
 namespace snap {
 
-static constexpr const wchar_t* kAppVersion = L"1.1.1";
+static constexpr const wchar_t* kAppVersion = L"1.1.2";
 static constexpr const wchar_t* kRepoUrl    = L"https://github.com/AnxiangLemon/SnapTool";
+
+// 从嵌入的多尺寸 .ico 资源加载匹配当前系统 DPI 的应用图标（共享句柄，无需手动 DestroyIcon）
+inline HICON LoadAppIcon(HINSTANCE hInst, bool smallIcon = false) {
+    int cx = GetSystemMetrics(smallIcon ? SM_CXSMICON : SM_CXICON);
+    int cy = GetSystemMetrics(smallIcon ? SM_CYSMICON : SM_CYICON);
+    HICON hIcon = static_cast<HICON>(LoadImageW(
+        hInst,
+        MAKEINTRESOURCEW(IDI_APP_ICON),
+        IMAGE_ICON,
+        cx,
+        cy,
+        LR_DEFAULTCOLOR | LR_SHARED
+    ));
+    return hIcon ? hIcon : LoadIconW(nullptr, IDI_APPLICATION);
+}
 
 // ============================================================
 // 基础常量与工具类型

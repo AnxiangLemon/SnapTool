@@ -14,6 +14,7 @@ enum class StitchResult {
     FirstFrame,
     Stitched,
     NoChange,
+    ScrolledUp,
     MatchFailed,
     MaxHeightReached
 };
@@ -30,8 +31,10 @@ public:
         m_stickyTop = 0;
         m_stickyBottom = 0;
         m_stickyInitialized = false;
+        m_liveY = 0;
         m_pixels.clear();
         m_prevFrame.clear();
+        m_liveFrame.clear();
     }
 
     int Width() const { return m_width; }
@@ -49,6 +52,8 @@ public:
             size_t cnt = static_cast<size_t>(w) * h;
             m_pixels.assign(framePixels, framePixels + cnt);
             m_prevFrame.assign(framePixels, framePixels + cnt);
+            m_liveFrame = m_prevFrame;
+            m_liveY = 0;
             m_height = h;
             m_frameCount = 1;
             return StitchResult::FirstFrame;
@@ -65,115 +70,134 @@ public:
             x1 = w;
         }
 
-        // 1. 先检查与上一帧是否基本无变化
-        if (ComputeFrameDiff(m_prevFrame.data(), framePixels, w, h, x0, x1) < 1.2) {
+        const size_t cnt = static_cast<size_t>(w) * h;
+        const int maxY = m_height - m_frameH;
+
+        // 1. 快速检查当前画面是否与最近跟踪帧（或高水位底帧）基本无变化
+        if (ComputeFrameDiff(m_liveFrame.data(), framePixels, w, h, x0, x1) < 1.2) {
+            return StitchResult::NoChange;
+        }
+        if (m_liveY != maxY && ComputeFrameDiff(m_prevFrame.data(), framePixels, w, h, x0, x1) < 1.2) {
+            m_liveY = maxY;
+            m_liveFrame.assign(framePixels, framePixels + cnt);
             return StitchResult::NoChange;
         }
 
-        // 2. 检测顶部/底部静止区域（吸顶导航栏、固定底栏）
-        int curTop = DetectStickyTop(m_prevFrame.data(), framePixels, w, h, x0, x1);
-        int curBot = DetectStickyBottom(m_prevFrame.data(), framePixels, w, h, x0, x1);
+        // 2. 优先与高水位底帧（m_prevFrame）做双向垂直匹配
+        int useTop = 0;
+        int useBot = 0;
+        ComputeScrollBand(m_prevFrame.data(), framePixels, w, h, x0, x1, &useTop, &useBot);
+        MatchOutcome mBot = MatchFrames(m_prevFrame.data(), framePixels, w, x0, x1, useTop, h - useBot);
 
-        // 限制固定栏最大占比，确保中间有足够滚动区
-        int maxSticky = h / 3;
-        curTop = (std::min)(curTop, maxSticky);
-        curBot = (std::min)(curBot, maxSticky);
-
-        // 避免将纯色空白边误判为固定底栏
-        if (curBot > 0 && !HasBandTexture(framePixels, w, h - curBot, h, x0, x1)) {
-            curBot = 0;
-        }
-
-        int useTop = curTop;
-        int useBot = curBot;
-        if (m_stickyInitialized) {
-            useTop = (std::min)(m_stickyTop, curTop);
-            useBot = (std::min)(m_stickyBottom, curBot);
-        }
-
-        int yTop = useTop;
-        int yBot = h - useBot;
-        int scrollH = yBot - yTop;
-        if (scrollH < 40) {
-            yTop = 0;
-            yBot = h;
-            useTop = 0;
-            useBot = 0;
-            scrollH = h;
-        }
-
-        // 3. 搜索垂直向下滚动偏移量 dy：frame[y] ≈ prev[y + dy]
-        double bestErr = 1e9;
-        int bestDy = FindBestVerticalShift(m_prevFrame.data(), framePixels, w, x0, x1, yTop, yBot, &bestErr);
-
-        if (bestDy <= 0) {
+        if (mBot.status == MatchStatus::SamePos) {
+            m_liveY = maxY;
+            m_liveFrame.assign(framePixels, framePixels + cnt);
             return StitchResult::NoChange;
         }
-        // 误差阈值校验（RGB 三通道截断和均值，约等价单通道平均误差 <= 6）
-        if (bestErr > 18.0) {
-            return StitchResult::MatchFailed;
-        }
 
-        // 更新稳定固定栏高度
-        if (!m_stickyInitialized) {
+        if (mBot.status == MatchStatus::Shifted && mBot.dy > 0) {
+            int bestDy = mBot.dy;
+            int yTop = useTop;
+            int yBot = h - useBot;
+            int scrollH = yBot - yTop;
+
+            // 更新稳定固定栏高度
             m_stickyTop = useTop;
             m_stickyBottom = useBot;
             m_stickyInitialized = true;
-        } else {
-            m_stickyTop = useTop;
-            m_stickyBottom = useBot;
+
+            // 在重叠区中部寻找像素差异最小的接缝行，避免将上一帧底部的淡出阴影/分隔线带入长图中间
+            int maxAdd = kMaxHeight - m_height;
+            if (maxAdd <= 0) {
+                return StitchResult::MaxHeightReached;
+            }
+
+            int overlap = scrollH - bestDy;
+            int bestR = overlap / 2;
+            if (overlap >= 4) {
+                int rMin = overlap / 4;
+                int rMax = (overlap * 3) / 4;
+                double minRowErr = 1e9;
+                int midR = overlap / 2;
+                for (int r = rMin; r <= rMax; ++r) {
+                    double e = ComputeRowDiff(
+                        m_prevFrame.data() + static_cast<size_t>(yTop + r + bestDy) * m_width,
+                        framePixels + static_cast<size_t>(yTop + r) * m_width,
+                        x0, x1);
+                    if (e + 0.15 < minRowErr ||
+                        (std::fabs(e - minRowErr) <= 0.15 && std::abs(r - midR) < std::abs(bestR - midR))) {
+                        minRowErr = e;
+                        bestR = r;
+                    }
+                }
+            }
+
+            int currSeamY = yTop + bestR;
+            int prevSeamY = yTop + bestR + bestDy;
+            int canvasSeamY = (m_height - h) + prevSeamY;
+            if (canvasSeamY < 0) canvasSeamY = 0;
+            if (canvasSeamY > m_height) canvasSeamY = m_height;
+
+            int addRows = (std::min)(bestDy, maxAdd);
+            int newHeight = m_height + addRows;
+            m_pixels.resize(static_cast<size_t>(newHeight) * m_width);
+
+            // 从接缝行开始，用当前帧更清晰的内容覆盖旧帧底部区域并一直拷贝到帧底
+            int copyRows = (std::min)(h - currSeamY, newHeight - canvasSeamY);
+            for (int r = 0; r < copyRows; ++r) {
+                const uint32_t* srcRow = framePixels + static_cast<size_t>(currSeamY + r) * m_width;
+                uint32_t* dstRow = m_pixels.data() + static_cast<size_t>(canvasSeamY + r) * m_width;
+                memcpy(dstRow, srcRow, static_cast<size_t>(m_width) * sizeof(uint32_t));
+            }
+
+            m_height = newHeight;
+            m_prevFrame.assign(framePixels, framePixels + cnt);
+            m_liveFrame = m_prevFrame;
+            m_liveY = m_height - m_frameH;
+            ++m_frameCount;
+            if (outDy) *outDy = addRows;
+
+            return (m_height >= kMaxHeight) ? StitchResult::MaxHeightReached : StitchResult::Stitched;
         }
 
-        // 4. 在重叠区中部寻找像素差异最小的接缝行，避免将上一帧底部的淡出阴影/分隔线带入长图中间
-        int maxAdd = kMaxHeight - m_height;
-        if (maxAdd <= 0) {
-            return StitchResult::MaxHeightReached;
+        if (mBot.status == MatchStatus::Shifted && mBot.dy < 0) {
+            // 用户向上回滚：仅更新实时跟踪位置，不拼接且不破坏高水位底帧与固定栏状态
+            m_liveY = maxY + mBot.dy;
+            m_liveFrame.assign(framePixels, framePixels + cnt);
+            return StitchResult::ScrolledUp;
         }
 
-        int overlap = scrollH - bestDy;
-        int bestR = overlap / 2;
-        if (overlap >= 4) {
-            int rMin = overlap / 4;
-            int rMax = (overlap * 3) / 4;
-            double minRowErr = 1e9;
-            int midR = overlap / 2;
-            for (int r = rMin; r <= rMax; ++r) {
-                double e = ComputeRowDiff(
-                    m_prevFrame.data() + static_cast<size_t>(yTop + r + bestDy) * m_width,
-                    framePixels + static_cast<size_t>(yTop + r) * m_width,
-                    x0, x1);
-                if (e + 0.15 < minRowErr ||
-                    (std::fabs(e - minRowErr) <= 0.15 && std::abs(r - midR) < std::abs(bestR - midR))) {
-                    minRowErr = e;
-                    bestR = r;
+        // 3. 若已处于回滚区间，尝试与最近实时跟踪帧（m_liveFrame）匹配连续上下滚动
+        if (m_liveY != maxY) {
+            int lTop = 0;
+            int lBot = 0;
+            ComputeScrollBand(m_liveFrame.data(), framePixels, w, h, x0, x1, &lTop, &lBot);
+            MatchOutcome mLive = MatchFrames(m_liveFrame.data(), framePixels, w, x0, x1, lTop, h - lBot);
+            if (mLive.status == MatchStatus::SamePos) {
+                m_liveFrame.assign(framePixels, framePixels + cnt);
+                return StitchResult::NoChange;
+            }
+            if (mLive.status == MatchStatus::Shifted) {
+                int estY = m_liveY + mLive.dy;
+                if (estY <= maxY) {
+                    m_liveY = estY;
+                    m_liveFrame.assign(framePixels, framePixels + cnt);
+                    return StitchResult::ScrolledUp;
                 }
             }
         }
 
-        int currSeamY = yTop + bestR;
-        int prevSeamY = yTop + bestR + bestDy;
-        int canvasSeamY = (m_height - h) + prevSeamY;
-        if (canvasSeamY < 0) canvasSeamY = 0;
-        if (canvasSeamY > m_height) canvasSeamY = m_height;
-
-        int addRows = (std::min)(bestDy, maxAdd);
-        int newHeight = m_height + addRows;
-        m_pixels.resize(static_cast<size_t>(newHeight) * m_width);
-
-        // 从接缝行开始，用当前帧更清晰的内容覆盖旧帧底部区域并一直拷贝到帧底
-        int copyRows = (std::min)(h - currSeamY, newHeight - canvasSeamY);
-        for (int r = 0; r < copyRows; ++r) {
-            const uint32_t* srcRow = framePixels + static_cast<size_t>(currSeamY + r) * m_width;
-            uint32_t* dstRow = m_pixels.data() + static_cast<size_t>(canvasSeamY + r) * m_width;
-            memcpy(dstRow, srcRow, static_cast<size_t>(m_width) * sizeof(uint32_t));
+        // 4. 大幅向上跳跃（超过一屏）时，在已拼接长画布中重定位当前视口
+        if (maxY > 0) {
+            int foundOffset = 0;
+            if (FindFrameInCanvas(framePixels, x0, x1, &foundOffset)) {
+                m_liveY = foundOffset;
+                m_liveFrame.assign(framePixels, framePixels + cnt);
+                return StitchResult::ScrolledUp;
+            }
         }
 
-        m_height = newHeight;
-        m_prevFrame.assign(framePixels, framePixels + static_cast<size_t>(w) * h);
-        ++m_frameCount;
-        if (outDy) *outDy = addRows;
-
-        return (m_height >= kMaxHeight) ? StitchResult::MaxHeightReached : StitchResult::Stitched;
+        return StitchResult::MatchFailed;
     }
 
     std::unique_ptr<Gdiplus::Bitmap> BuildBitmap() const {
@@ -278,15 +302,59 @@ private:
         return cnt > 0 && (static_cast<double>(gradSum) / static_cast<double>(cnt)) > 4.0;
     }
 
-    static int FindBestVerticalShift(const uint32_t* prev, const uint32_t* curr,
-                                     int w, int x0, int x1, int yTop, int yBot,
-                                     double* outBestErr) {
+    struct FineScore {
+        double err = 1e9;
+        double ncc = 0.0;
+        double stdRef = 0.0;
+        double stdCurr = 0.0;
+    };
+
+    enum class MatchStatus { SamePos, Shifted, NoMatch };
+
+    struct MatchOutcome {
+        MatchStatus status = MatchStatus::NoMatch;
+        int dy = 0; // >0: 向下滚动, <0: 向上回滚
+        double err = 1e9;
+    };
+
+    void ComputeScrollBand(const uint32_t* refFrame, const uint32_t* currFrame,
+                           int w, int h, int x0, int x1,
+                           int* outTop, int* outBot) const {
+        int curTop = DetectStickyTop(refFrame, currFrame, w, h, x0, x1);
+        int curBot = DetectStickyBottom(refFrame, currFrame, w, h, x0, x1);
+
+        int maxSticky = h / 3;
+        curTop = (std::min)(curTop, maxSticky);
+        curBot = (std::min)(curBot, maxSticky);
+
+        if (curBot > 0 && !HasBandTexture(currFrame, w, h - curBot, h, x0, x1)) {
+            curBot = 0;
+        }
+
+        int useTop = curTop;
+        int useBot = curBot;
+        if (m_stickyInitialized) {
+            useTop = (std::min)(m_stickyTop, curTop);
+            useBot = (std::min)(m_stickyBottom, curBot);
+        }
+
+        if ((h - useBot) - useTop < 40) {
+            useTop = 0;
+            useBot = 0;
+        }
+        *outTop = useTop;
+        *outBot = useBot;
+    }
+
+    static MatchOutcome MatchFrames(const uint32_t* ref, const uint32_t* curr,
+                                    int w, int x0, int x1, int yTop, int yBot) {
+        MatchOutcome out;
         int scrollH = yBot - yTop;
         int minOverlap = (std::max)(24, scrollH / 6);
         int maxDy = scrollH - minOverlap;
-        if (maxDy < 1) return 0;
+        if (maxDy < 1) return out;
 
-        // 阶段 1：预计算每行 64 点灰度签名，做高速粗搜索
+        // 阶段 1：预计算每行 64 点灰度签名，做高速双向粗搜索 (dy in [-maxDy, +maxDy])
         static constexpr int kSigCols = 64;
         int spanX = x1 - x0;
         int sampleX[kSigCols];
@@ -294,52 +362,75 @@ private:
             sampleX[i] = x0 + (i * spanX) / kSigCols;
         }
 
-        std::vector<uint8_t> prevSig(static_cast<size_t>(scrollH) * kSigCols);
+        std::vector<uint8_t> refSig(static_cast<size_t>(scrollH) * kSigCols);
         std::vector<uint8_t> currSig(static_cast<size_t>(scrollH) * kSigCols);
         for (int r = 0; r < scrollH; ++r) {
-            const uint32_t* pr = prev + static_cast<size_t>(yTop + r) * w;
+            const uint32_t* rr = ref + static_cast<size_t>(yTop + r) * w;
             const uint32_t* cr = curr + static_cast<size_t>(yTop + r) * w;
-            uint8_t* ps = prevSig.data() + static_cast<size_t>(r) * kSigCols;
+            uint8_t* rs = refSig.data() + static_cast<size_t>(r) * kSigCols;
             uint8_t* cs = currSig.data() + static_cast<size_t>(r) * kSigCols;
             for (int i = 0; i < kSigCols; ++i) {
-                ps[i] = PixelLuma(pr[sampleX[i]]);
+                rs[i] = PixelLuma(rr[sampleX[i]]);
                 cs[i] = PixelLuma(cr[sampleX[i]]);
             }
         }
 
-        struct Cand { int dy; double err; };
-        std::vector<Cand> cands;
-        cands.reserve(static_cast<size_t>(maxDy / 2 + 2));
+        int coarseStep = (maxDy > 320) ? 2 : 1;
+        if (coarseStep == 2 && scrollH >= 2) {
+            // 步长为 2 时对签名做 2 行纵向平滑，避免 1px 细文字/细线在偶数偏移处漏检
+            for (int r = 0; r < scrollH - 1; ++r) {
+                uint8_t* rs0 = refSig.data() + static_cast<size_t>(r) * kSigCols;
+                const uint8_t* rs1 = refSig.data() + static_cast<size_t>(r + 1) * kSigCols;
+                uint8_t* cs0 = currSig.data() + static_cast<size_t>(r) * kSigCols;
+                const uint8_t* cs1 = currSig.data() + static_cast<size_t>(r + 1) * kSigCols;
+                for (int i = 0; i < kSigCols; ++i) {
+                    rs0[i] = static_cast<uint8_t>((static_cast<int>(rs0[i]) + static_cast<int>(rs1[i])) >> 1);
+                    cs0[i] = static_cast<uint8_t>((static_cast<int>(cs0[i]) + static_cast<int>(cs1[i])) >> 1);
+                }
+            }
+        }
 
-        int coarseStep = (maxDy > 160) ? 2 : 1;
-        for (int dy = 1; dy <= maxDy; dy += coarseStep) {
-            int overlap = scrollH - dy;
+        auto evalCoarse = [&](int dy) -> double {
+            int absDy = std::abs(dy);
+            int overlap = scrollH - absDy;
             int margin = (overlap >= 48) ? (std::min)(12, overlap / 6) : 0;
             int rStart = margin;
             int rSpan = overlap - margin * 2;
             int rowsToCheck = (std::min)(rSpan, 56);
+            if (rowsToCheck <= 0) return 1e9;
             uint64_t errSum = 0;
             uint64_t cnt = 0;
             for (int k = 0; k < rowsToCheck; ++k) {
                 int r = rStart + ((rowsToCheck == 1) ? 0 : (k * (rSpan - 1)) / (rowsToCheck - 1));
-                const uint8_t* cs = currSig.data() + static_cast<size_t>(r) * kSigCols;
-                const uint8_t* ps = prevSig.data() + static_cast<size_t>(r + dy) * kSigCols;
+                int cRow = (dy >= 0) ? r : (r + absDy);
+                int pRow = (dy >= 0) ? (r + absDy) : r;
+                const uint8_t* cs = currSig.data() + static_cast<size_t>(cRow) * kSigCols;
+                const uint8_t* rs = refSig.data() + static_cast<size_t>(pRow) * kSigCols;
                 for (int i = 0; i < kSigCols; ++i) {
-                    int d = std::abs(static_cast<int>(cs[i]) - static_cast<int>(ps[i]));
+                    int d = std::abs(static_cast<int>(cs[i]) - static_cast<int>(rs[i]));
                     errSum += static_cast<uint64_t>(d < 25 ? d : 25); // 截断抗噪
                 }
                 cnt += kSigCols;
             }
-            double e = cnt > 0 ? static_cast<double>(errSum) / static_cast<double>(cnt) : 1e9;
-            cands.push_back({ dy, e });
+            return cnt > 0 ? static_cast<double>(errSum) / static_cast<double>(cnt) : 1e9;
+        };
+
+        struct Cand { int dy; double err; };
+        std::vector<Cand> cands;
+        cands.reserve(static_cast<size_t>(maxDy + 3));
+        cands.push_back({ 0, evalCoarse(0) });
+
+        for (int absDy = 1; absDy <= maxDy; absDy += coarseStep) {
+            cands.push_back({ absDy, evalCoarse(absDy) });
+            cands.push_back({ -absDy, evalCoarse(-absDy) });
         }
 
         std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-            if (std::fabs(a.err - b.err) < 0.05) return a.dy < b.dy;
-            return a.err < b.err;
+            if (a.err != b.err) return a.err < b.err;
+            return std::abs(a.dy) < std::abs(b.dy);
         });
 
-        // 选取最多 6 个相距 >= 4px 的粗搜候选点做逐像素 RGB 精匹配
+        // 选取最多 8 个相距 >= 4px 的粗搜候选点做逐像素 RGB 精匹配
         std::vector<int> topDys;
         for (const auto& c : cands) {
             bool tooClose = false;
@@ -351,50 +442,258 @@ private:
             }
             if (!tooClose) {
                 topDys.push_back(c.dy);
-                if (topDys.size() >= 6) break;
+                if (topDys.size() >= 8) break;
             }
         }
 
-        // 阶段 2：全 RGB 精匹配（截断误差，抗光标闪烁/小动图）
-        int bestDy = 0;
-        double bestErr = 1e9;
+        // 阶段 2：全 RGB 精匹配 + 归一化互相关 (NCC) 校验
         int xStep = (spanX > 900) ? 3 : 2;
-
-        auto evalFine = [&](int dy) -> double {
-            int overlap = scrollH - dy;
+        auto evalFine = [&](int dy) -> FineScore {
+            int absDy = std::abs(dy);
+            int overlap = scrollH - absDy;
             int margin = (overlap >= 48) ? (std::min)(12, overlap / 6) : 0;
             int rStart = margin;
             int rSpan = overlap - margin * 2;
             int rowsToCheck = (std::min)(rSpan, 72);
+            if (rowsToCheck <= 0) return {};
+
             uint64_t errSum = 0;
             uint64_t cnt = 0;
+            double sumC = 0.0, sumP = 0.0, sumCC = 0.0, sumPP = 0.0, sumCP = 0.0;
             for (int k = 0; k < rowsToCheck; ++k) {
                 int r = rStart + ((rowsToCheck == 1) ? 0 : (k * (rSpan - 1)) / (rowsToCheck - 1));
-                const uint32_t* cr = curr + static_cast<size_t>(yTop + r) * w;
-                const uint32_t* pr = prev + static_cast<size_t>(yTop + r + dy) * w;
+                int cRow = (dy >= 0) ? r : (r + absDy);
+                int pRow = (dy >= 0) ? (r + absDy) : r;
+                const uint32_t* cr = curr + static_cast<size_t>(yTop + cRow) * w;
+                const uint32_t* rr = ref + static_cast<size_t>(yTop + pRow) * w;
                 for (int x = x0; x < x1; x += xStep) {
-                    int d = PixelDiffRGB(cr[x], pr[x]);
+                    int d = PixelDiffRGB(cr[x], rr[x]);
                     errSum += static_cast<uint64_t>(d < 60 ? d : 60);
+                    double lc = static_cast<double>(PixelLuma(cr[x]));
+                    double lp = static_cast<double>(PixelLuma(rr[x]));
+                    sumC += lc;
+                    sumP += lp;
+                    sumCC += lc * lc;
+                    sumPP += lp * lp;
+                    sumCP += lc * lp;
+                    ++cnt;
+                }
+            }
+            if (cnt == 0) return {};
+            double n = static_cast<double>(cnt);
+            FineScore fs;
+            fs.err = static_cast<double>(errSum) / n;
+            double meanC = sumC / n;
+            double meanP = sumP / n;
+            double varC = (std::max)(0.0, sumCC / n - meanC * meanC);
+            double varP = (std::max)(0.0, sumPP / n - meanP * meanP);
+            fs.stdCurr = std::sqrt(varC);
+            fs.stdRef = std::sqrt(varP);
+            if (fs.stdCurr > 1.0 && fs.stdRef > 1.0) {
+                double cov = sumCP / n - meanC * meanP;
+                fs.ncc = cov / (fs.stdCurr * fs.stdRef);
+            }
+            return fs;
+        };
+
+        FineScore score0 = evalFine(0);
+        int bestDy = 0;
+        FineScore bestScore = score0;
+        std::vector<uint8_t> visited(static_cast<size_t>(2 * maxDy + 1), 0);
+        visited[static_cast<size_t>(maxDy)] = 1;
+
+        for (int centerDy : topDys) {
+            int lo = (std::max)(-maxDy, centerDy - 3);
+            int hi = (std::min)(maxDy, centerDy + 3);
+            for (int dy = lo; dy <= hi; ++dy) {
+                size_t vIdx = static_cast<size_t>(dy + maxDy);
+                if (visited[vIdx]) continue;
+                visited[vIdx] = 1;
+                FineScore sc = evalFine(dy);
+                if (sc.err + 0.05 < bestScore.err ||
+                    (std::fabs(sc.err - bestScore.err) <= 0.05 && std::abs(dy) < std::abs(bestDy))) {
+                    bestScore = sc;
+                    bestDy = dy;
+                }
+            }
+        }
+
+        if (bestDy == 0) {
+            if (score0.err <= 4.0) {
+                out.status = MatchStatus::SamePos;
+                out.dy = 0;
+                out.err = score0.err;
+            }
+            return out;
+        }
+
+        // 严格防误匹配门限：误差需达标且显著优于 dy==0，并校验局部结构相关性（NCC）
+        if (bestScore.err > 18.0) return out;
+        bool beatsZero = (bestScore.err <= score0.err * 0.70) ||
+                         (bestScore.err <= 0.8 && score0.err >= 1.2);
+        if (!beatsZero) return out;
+
+        if (bestScore.stdRef >= 3.0 && bestScore.stdCurr >= 3.0) {
+            if (bestScore.ncc < 0.55) return out;
+        } else {
+            if (bestScore.err > 3.0 || bestScore.err > score0.err * 0.50) return out;
+        }
+
+        out.status = MatchStatus::Shifted;
+        out.dy = bestDy;
+        out.err = bestScore.err;
+        return out;
+    }
+
+    bool FindFrameInCanvas(const uint32_t* curr, int x0, int x1, int* outOffset) const {
+        if (!curr || m_pixels.empty() || m_width <= 0 || m_frameH <= 0) return false;
+        int maxY = m_height - m_frameH;
+        if (maxY <= 0) return false;
+
+        int yTop = m_stickyInitialized ? m_stickyTop : 0;
+        int yBot = m_frameH - (m_stickyInitialized ? m_stickyBottom : 0);
+        if (yBot - yTop < 40) {
+            yTop = 0;
+            yBot = m_frameH;
+        }
+        int scrollH = yBot - yTop;
+        int margin = (scrollH >= 48) ? (std::min)(16, scrollH / 6) : 0;
+        int rStart = margin;
+        int rSpan = scrollH - margin * 2;
+        if (rSpan < 1) return false;
+
+        static constexpr int kCoarseCols = 32;
+        int spanX = x1 - x0;
+        int sampleX[kCoarseCols];
+        for (int i = 0; i < kCoarseCols; ++i) {
+            sampleX[i] = x0 + (i * spanX) / kCoarseCols;
+        }
+
+        int kCoarseRows = (std::min)(rSpan, 12);
+        auto evalCoarse = [&](int s) -> double {
+            uint64_t errSum = 0;
+            uint64_t cnt = 0;
+            for (int k = 0; k < kCoarseRows; ++k) {
+                int r = rStart + ((kCoarseRows == 1) ? 0 : (k * (rSpan - 1)) / (kCoarseRows - 1));
+                const uint32_t* cr = curr + static_cast<size_t>(yTop + r) * m_width;
+                const uint32_t* mr = m_pixels.data() + static_cast<size_t>(yTop + s + r) * m_width;
+                for (int i = 0; i < kCoarseCols; ++i) {
+                    int x = sampleX[i];
+                    int d = std::abs(static_cast<int>(PixelLuma(cr[x])) - static_cast<int>(PixelLuma(mr[x])));
+                    errSum += static_cast<uint64_t>(d < 25 ? d : 25);
                     ++cnt;
                 }
             }
             return cnt > 0 ? static_cast<double>(errSum) / static_cast<double>(cnt) : 1e9;
         };
 
-        for (int centerDy : topDys) {
-            int lo = (std::max)(1, centerDy - 3);
-            int hi = (std::min)(maxDy, centerDy + 3);
-            for (int dy = lo; dy <= hi; ++dy) {
-                double err = evalFine(dy);
-                if (err + 0.25 < bestErr || (std::fabs(err - bestErr) <= 0.25 && dy < bestDy)) {
-                    bestErr = err;
-                    bestDy = dy;
+        struct Cand { int s; double err; };
+        std::vector<Cand> cands;
+        cands.reserve(static_cast<size_t>(maxY / 4 + 2));
+        for (int s = 0; s <= maxY; s += 4) {
+            cands.push_back({ s, evalCoarse(s) });
+        }
+        if (cands.empty()) return false;
+
+        double medianCoarseErr = 0.0;
+        if (cands.size() >= 8) {
+            std::vector<double> errs;
+            errs.reserve(cands.size());
+            for (const auto& c : cands) errs.push_back(c.err);
+            size_t mid = errs.size() / 2;
+            std::nth_element(errs.begin(), errs.begin() + static_cast<std::ptrdiff_t>(mid), errs.end());
+            medianCoarseErr = errs[mid];
+        }
+
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+            if (a.err != b.err) return a.err < b.err;
+            return a.s < b.s;
+        });
+
+        std::vector<int> topOffsets;
+        for (const auto& c : cands) {
+            bool tooClose = false;
+            for (int prevS : topOffsets) {
+                if (std::abs(prevS - c.s) < 8) {
+                    tooClose = true;
+                    break;
+                }
+            }
+            if (!tooClose) {
+                topOffsets.push_back(c.s);
+                if (topOffsets.size() >= 4) break;
+            }
+        }
+
+        int xStep = (spanX > 900) ? 3 : 2;
+        int rowsToCheck = (std::min)(rSpan, 64);
+        auto evalFine = [&](int s) -> FineScore {
+            uint64_t errSum = 0;
+            uint64_t cnt = 0;
+            double sumC = 0.0, sumP = 0.0, sumCC = 0.0, sumPP = 0.0, sumCP = 0.0;
+            for (int k = 0; k < rowsToCheck; ++k) {
+                int r = rStart + ((rowsToCheck == 1) ? 0 : (k * (rSpan - 1)) / (rowsToCheck - 1));
+                const uint32_t* cr = curr + static_cast<size_t>(yTop + r) * m_width;
+                const uint32_t* mr = m_pixels.data() + static_cast<size_t>(yTop + s + r) * m_width;
+                for (int x = x0; x < x1; x += xStep) {
+                    int d = PixelDiffRGB(cr[x], mr[x]);
+                    errSum += static_cast<uint64_t>(d < 60 ? d : 60);
+                    double lc = static_cast<double>(PixelLuma(cr[x]));
+                    double lp = static_cast<double>(PixelLuma(mr[x]));
+                    sumC += lc;
+                    sumP += lp;
+                    sumCC += lc * lc;
+                    sumPP += lp * lp;
+                    sumCP += lc * lp;
+                    ++cnt;
+                }
+            }
+            if (cnt == 0) return {};
+            double n = static_cast<double>(cnt);
+            FineScore fs;
+            fs.err = static_cast<double>(errSum) / n;
+            double meanC = sumC / n;
+            double meanP = sumP / n;
+            double varC = (std::max)(0.0, sumCC / n - meanC * meanC);
+            double varP = (std::max)(0.0, sumPP / n - meanP * meanP);
+            fs.stdCurr = std::sqrt(varC);
+            fs.stdRef = std::sqrt(varP);
+            if (fs.stdCurr > 1.0 && fs.stdRef > 1.0) {
+                double cov = sumCP / n - meanC * meanP;
+                fs.ncc = cov / (fs.stdCurr * fs.stdRef);
+            }
+            return fs;
+        };
+
+        int bestS = -1;
+        FineScore bestScore;
+        std::vector<uint8_t> visited(static_cast<size_t>(maxY + 1), 0);
+        for (int centerS : topOffsets) {
+            int lo = (std::max)(0, centerS - 4);
+            int hi = (std::min)(maxY, centerS + 4);
+            for (int s = lo; s <= hi; ++s) {
+                if (visited[static_cast<size_t>(s)]) continue;
+                visited[static_cast<size_t>(s)] = 1;
+                FineScore sc = evalFine(s);
+                if (bestS < 0 || sc.err + 0.25 < bestScore.err) {
+                    bestScore = sc;
+                    bestS = s;
                 }
             }
         }
 
-        if (outBestErr) *outBestErr = bestErr;
-        return bestDy;
+        if (bestS < 0 || bestScore.err > 12.0) return false;
+        if (bestScore.stdRef >= 3.0 && bestScore.stdCurr >= 3.0) {
+            if (bestScore.ncc < 0.72) return false;
+        } else {
+            if (bestScore.err > 2.5) return false;
+        }
+        if (cands.size() >= 8) {
+            if (evalCoarse(bestS) > medianCoarseErr * 0.60) return false;
+        }
+
+        if (outOffset) *outOffset = bestS;
+        return true;
     }
 
     int m_width = 0;
@@ -404,8 +703,10 @@ private:
     int m_stickyTop = 0;
     int m_stickyBottom = 0;
     bool m_stickyInitialized = false;
+    int m_liveY = 0;
     std::vector<uint32_t> m_pixels;
     std::vector<uint32_t> m_prevFrame;
+    std::vector<uint32_t> m_liveFrame;
 };
 
 // ============================================================
@@ -444,6 +745,7 @@ public:
         m_noChangeCount = 0;
         m_flashTicks = 0;
         m_hoverBtn = -1;
+        m_pressedBtn = -1;
         m_statusNote = L"滚轮下滑或点自动";
         m_stitcher.Reset(w, h);
 
@@ -453,6 +755,10 @@ public:
 
         CreateBorderWindows();
         CreateControlBar();
+        if (!m_barWnd) {
+            Close();
+            return false;
+        }
         CreatePreviewWindow();
 
         // 延迟 80ms 抓首帧，确保原截图遮罩窗口已完全消失
@@ -461,6 +767,9 @@ public:
     }
 
     void Close() {
+        m_pressedBtn = -1;
+        m_hoverBtn = -1;
+        m_trackingMouse = false;
         if (m_barWnd && IsWindow(m_barWnd)) {
             KillTimer(m_barWnd, TIMER_INIT_CAPTURE);
             KillTimer(m_barWnd, TIMER_POLL_CAPTURE);
@@ -514,6 +823,8 @@ private:
         WNDCLASSEXW wc = {};
         wc.cbSize = sizeof(wc);
         wc.hInstance = hInst;
+        wc.hIcon = LoadAppIcon(hInst, false);
+        wc.hIconSm = LoadAppIcon(hInst, true);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
 
         wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -625,6 +936,7 @@ private:
 
         m_barW = barW;
         m_barH = barH;
+        LayoutBarButtons();
         m_barWnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             kBarClass, L"SnapToolScrollBar",
@@ -632,7 +944,6 @@ private:
             bx, by, barW, barH,
             nullptr, nullptr, m_hInst, this);
         ExcludeWindowFromCapture(m_barWnd);
-        LayoutBarButtons();
     }
 
     void CreatePreviewWindow() {
@@ -726,6 +1037,11 @@ private:
             }
             if (m_previewWnd) InvalidateRect(m_previewWnd, nullptr, FALSE);
             if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
+        } else if (res == StitchResult::ScrolledUp) {
+            if (!m_autoScroll) {
+                m_statusNote = L"请向下滚动继续拼接";
+            }
+            if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
         } else if (res == StitchResult::MaxHeightReached) {
             StopAutoScroll();
             m_statusNote = L"已达上限，请保存/复制";
@@ -795,6 +1111,7 @@ private:
 
     void FinishCopy() {
         StopAutoScroll();
+        if (m_stitcher.Empty()) CaptureAndStitchOnce();
         auto bmp = m_stitcher.BuildBitmap();
         HWND owner = m_barWnd;
         if (bmp) {
@@ -810,6 +1127,7 @@ private:
 
     void FinishSave() {
         StopAutoScroll();
+        if (m_stitcher.Empty()) CaptureAndStitchOnce();
         auto bmp = m_stitcher.BuildBitmap();
         if (!bmp) {
             Close();
@@ -836,6 +1154,7 @@ private:
 
     void FinishPin() {
         StopAutoScroll();
+        if (m_stitcher.Empty()) CaptureAndStitchOnce();
         auto bmp = m_stitcher.BuildBitmap();
         int sx = m_rect.left;
         int sy = m_rect.top;
@@ -1125,19 +1444,32 @@ private:
 
             case WM_MOUSELEAVE:
                 m_trackingMouse = false;
+                m_pressedBtn = -1;
                 if (m_hoverBtn != -1) {
                     m_hoverBtn = -1;
                     InvalidateRect(m_barWnd, nullptr, FALSE);
                 }
                 return 0;
 
+            case WM_LBUTTONDOWN: {
+                POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+                m_pressedBtn = -1;
+                for (int i = 0; i < static_cast<int>(m_barBtns.size()); ++i) {
+                    if (PointInRect(pt, m_barBtns[i].rect)) {
+                        m_pressedBtn = i;
+                        break;
+                    }
+                }
+                return 0;
+            }
+
             case WM_LBUTTONUP: {
                 POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
-                for (const auto& b : m_barBtns) {
-                    if (PointInRect(pt, b.rect)) {
-                        HandleBarClick(b.action);
-                        return 0;
-                    }
+                int pressed = m_pressedBtn;
+                m_pressedBtn = -1;
+                if (pressed >= 0 && pressed < static_cast<int>(m_barBtns.size()) &&
+                    PointInRect(pt, m_barBtns[pressed].rect)) {
+                    HandleBarClick(m_barBtns[pressed].action);
                 }
                 return 0;
             }
@@ -1203,6 +1535,7 @@ private:
     ScrollStitcher m_stitcher;
     std::vector<BarButton> m_barBtns;
     int m_hoverBtn = -1;
+    int m_pressedBtn = -1;
     bool m_trackingMouse = false;
     bool m_autoScroll = false;
     int m_noChangeCount = 0;

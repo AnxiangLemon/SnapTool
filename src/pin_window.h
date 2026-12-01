@@ -17,6 +17,8 @@ public:
         wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
         wc.lpfnWndProc = StaticWndProc;
         wc.hInstance = hInst;
+        wc.hIcon = LoadAppIcon(hInst, false);
+        wc.hIconSm = LoadAppIcon(hInst, true);
         wc.hCursor = LoadCursorW(nullptr, IDC_SIZEALL);
         wc.lpszClassName = kClassName;
         RegisterClassExW(&wc);
@@ -220,7 +222,13 @@ private:
             }
             case WM_MOUSELEAVE:
                 m_hovered = false;
+                m_mbuttonDown = false;
                 InvalidateRect(m_hwnd, nullptr, FALSE);
+                return 0;
+
+            case WM_CAPTURECHANGED:
+                m_dragging = false;
+                m_mbuttonDown = false;
                 return 0;
 
             case WM_LBUTTONUP:
@@ -236,8 +244,15 @@ private:
                 }
                 return 0;
 
+            case WM_MBUTTONDOWN:
+                m_mbuttonDown = true;
+                return 0;
+
             case WM_MBUTTONUP:
-                DestroyWindow(m_hwnd);
+                if (m_mbuttonDown) {
+                    m_mbuttonDown = false;
+                    DestroyWindow(m_hwnd);
+                }
                 return 0;
 
             case WM_RBUTTONUP: {
@@ -339,6 +354,7 @@ private:
     BYTE m_alpha = 255;
     bool m_hovered = false;
     bool m_dragging = false;
+    bool m_mbuttonDown = false;
     int m_flashTicks = 0;
     POINT m_dragStartCursor = {};
     POINT m_dragStartWin = {};

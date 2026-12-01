@@ -257,10 +257,10 @@ inline void AddRoundedRectPath(Gdiplus::GraphicsPath& path, float x, float y, fl
 inline void DrawMagnifier(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
                           POINT cursorLocal, float scale) {
     const int gridCount = 11; // 11x11 采样
-    const int cellPx = static_cast<int>(10 * scale);
+    const int cellPx = (std::max)(8, static_cast<int>(std::lround(12.0f * scale)));
     const int viewW = gridCount * cellPx;
     const int viewH = gridCount * cellPx;
-    const int infoH = static_cast<int>(44 * scale);
+    const int infoH = static_cast<int>(std::lround(58.0f * scale));
     const int boxW = viewW;
     const int boxH = viewH + infoH;
     const int offset = static_cast<int>(20 * scale);
@@ -298,7 +298,7 @@ inline void DrawMagnifier(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
         g.DrawLine(&gridPen, bx, by + i * cellPx, bx + viewW, by + i * cellPx);
     }
 
-    // 中心十字与中心像素红框
+    // 中心十字与中心像素高亮框
     int midX = bx + half * cellPx;
     int midY = by + half * cellPx;
     Gdiplus::Pen crossPen(Gdiplus::Color(220, 0, 174, 255), 1.5f);
@@ -314,7 +314,7 @@ inline void DrawMagnifier(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
 
     g.SetSmoothingMode(prevMode);
 
-    // 文本信息：坐标 + 色值
+    // 文本信息：坐标 + 色值 + 独立提示行（严格限制在信息区宽度内，绝不溢出）
     uint32_t cpx = screen.GetPixelSafe(cursorLocal.x, cursorLocal.y);
     int r = (cpx >> 16) & 0xFF;
     int gr = (cpx >> 8) & 0xFF;
@@ -322,23 +322,44 @@ inline void DrawMagnifier(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
 
     wchar_t line1[64] = {}, line2[64] = {};
     swprintf_s(line1, L"POS (%d, %d)", cursorLocal.x, cursorLocal.y);
-    swprintf_s(line2, L"#%02X%02X%02X  [C]复制", r, gr, b);
+    swprintf_s(line2, L"#%02X%02X%02X", r, gr, b);
 
-    Gdiplus::FontFamily ff(L"Consolas");
-    Gdiplus::Font font(&ff, 11.0f * scale, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::FontFamily monoFF(L"Consolas");
+    Gdiplus::Font monoFont(&monoFF, 11.0f * scale, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::FontFamily uiFF(L"Microsoft YaHei UI");
+    Gdiplus::Font hintFont(&uiFF, 10.5f * scale, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+
     Gdiplus::SolidBrush txtBr(Gdiplus::Color(240, 235, 240, 248));
+    Gdiplus::SolidBrush hintBr(Gdiplus::Color(200, 156, 163, 175));
     Gdiplus::SolidBrush swatchBr(Gdiplus::Color(255, static_cast<BYTE>(r), static_cast<BYTE>(gr), static_cast<BYTE>(b)));
 
-    int pad = static_cast<int>(6 * scale);
-    g.DrawString(line1, -1, &font,
-                 Gdiplus::PointF(static_cast<float>(bx + pad), static_cast<float>(by + viewH + 4 * scale)), &txtBr);
+    Gdiplus::StringFormat sf(Gdiplus::StringFormat::GenericTypographic());
+    sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+    sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
-    int swSz = static_cast<int>(10 * scale);
-    g.FillRectangle(&swatchBr, bx + pad, by + viewH + static_cast<int>(24 * scale), swSz, swSz);
-    g.DrawRectangle(&borderPen, bx + pad, by + viewH + static_cast<int>(24 * scale), swSz, swSz);
-    g.DrawString(line2, -1, &font,
-                 Gdiplus::PointF(static_cast<float>(bx + pad + swSz + 5 * scale),
-                                 static_cast<float>(by + viewH + 22 * scale)), &txtBr);
+    const float pad = 7.0f * scale;
+    const float innerW = static_cast<float>(boxW) - pad * 2.0f;
+    const float infoTop = static_cast<float>(by + viewH);
+
+    // 第 1 行：坐标
+    g.DrawString(line1, -1, &monoFont,
+                 Gdiplus::RectF(bx + pad, infoTop + 4.0f * scale, innerW, 16.0f * scale), &sf, &txtBr);
+
+    // 第 2 行：色块 + HEX 色值
+    const int swSz = static_cast<int>(std::lround(10.0f * scale));
+    const float row2Y = infoTop + 21.0f * scale;
+    const int swY = static_cast<int>(std::lround(row2Y + (16.0f * scale - swSz) * 0.5f));
+    g.FillRectangle(&swatchBr, static_cast<int>(std::lround(bx + pad)), swY, swSz, swSz);
+    g.DrawRectangle(&borderPen, static_cast<int>(std::lround(bx + pad)), swY, swSz, swSz);
+
+    const float hexX = bx + pad + swSz + 6.0f * scale;
+    g.DrawString(line2, -1, &monoFont,
+                 Gdiplus::RectF(hexX, row2Y, (std::max)(0.0f, bx + boxW - pad - hexX), 16.0f * scale), &sf, &txtBr);
+
+    // 第 3 行：按 C 复制色值
+    g.DrawString(L"按 C 复制色值", -1, &hintFont,
+                 Gdiplus::RectF(bx + pad, infoTop + 38.0f * scale, innerW, 16.0f * scale), &sf, &hintBr);
 }
 
 // ============================================================

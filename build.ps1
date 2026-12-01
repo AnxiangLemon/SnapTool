@@ -13,6 +13,9 @@ if (-not $OutFile) {
 if (-not (Get-Command g++ -ErrorAction SilentlyContinue)) {
     throw "未找到 g++，请先安装 MinGW-w64 并将其 bin 目录加入 PATH。"
 }
+if (-not (Get-Command windres -ErrorAction SilentlyContinue)) {
+    throw "未找到 windres，请确认 MinGW-w64 工具链完整并已加入 PATH。"
+}
 
 # 检测输出文件是否被当前正在运行的进程占用
 if (Test-Path $OutFile) {
@@ -24,20 +27,41 @@ if (Test-Path $OutFile) {
     }
 }
 
-Write-Host "[1/2] 编译纯原生单文件 $OutFile ..." -ForegroundColor Cyan
+Write-Host "[1/3] 编译应用图标与版本资源..." -ForegroundColor Cyan
 
-& g++ -Os -s -std=c++17 -Wall -Wextra -mwindows -municode `
-    -static -static-libgcc -static-libstdc++ `
-    (Join-Path $root "src\main.cpp") `
-    -o $OutFile `
-    -luser32 -lgdi32 -lgdiplus -lshell32 -lcomdlg32 -ldwmapi -ladvapi32
+$resObj = Join-Path $env:TEMP ("SnapTool_res_" + $PID + ".o")
+try {
+    & windres -c 65001 `
+        -I (Join-Path $root "src") `
+        (Join-Path $root "src\resource.rc") `
+        -O coff -o $resObj
 
-if ($LASTEXITCODE -ne 0) {
-    throw "编译失败！"
+    if ($LASTEXITCODE -ne 0) {
+        throw "资源编译失败！"
+    }
+
+    Write-Host "[2/3] 编译纯原生单文件 $OutFile ..." -ForegroundColor Cyan
+
+    & g++ -Os -s -std=c++17 -Wall -Wextra -mwindows -municode `
+        -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti `
+        -static -static-libgcc -static-libstdc++ `
+        "-Wl,--gc-sections" `
+        (Join-Path $root "src\main.cpp") `
+        $resObj `
+        -o $OutFile `
+        -luser32 -lgdi32 -lgdiplus -lshell32 -lcomdlg32 -ldwmapi -ladvapi32
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "编译失败！"
+    }
+} finally {
+    if (Test-Path $resObj) {
+        Remove-Item $resObj -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $sizeKB = [Math]::Round((Get-Item $OutFile).Length / 1KB, 1)
-Write-Host "[2/2] 编译成功：$OutFile ($sizeKB KB)" -ForegroundColor Green
+Write-Host "[3/3] 编译成功：$OutFile ($sizeKB KB)" -ForegroundColor Green
 
 if ($RunSelfTest) {
     Write-Host "[自测] 执行端到端验证..." -ForegroundColor Cyan

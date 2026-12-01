@@ -51,6 +51,8 @@ public:
         m_hoverBtnIdx = -1;
         m_hoverColorIdx = -1;
         m_hoverSizeIdx = -1;
+        m_pressedToolbarBtn = -1;
+        m_rbuttonDown = false;
         m_toastText.clear();
 
         POINT cur = {};
@@ -115,6 +117,8 @@ private:
         wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
         wc.lpfnWndProc = StaticWndProc;
         wc.hInstance = hInst;
+        wc.hIcon = LoadAppIcon(hInst, false);
+        wc.hIconSm = LoadAppIcon(hInst, true);
         wc.hCursor = LoadCursorW(nullptr, IDC_CROSS);
         wc.lpszClassName = kClassName;
         RegisterClassExW(&wc);
@@ -878,6 +882,8 @@ private:
                 }
                 m_dragMode = DragMode::None;
                 m_isDrawing = false;
+                m_pressedToolbarBtn = -1;
+                m_rbuttonDown = false;
                 return 0;
             }
 
@@ -918,12 +924,13 @@ private:
                 }
 
                 if (m_phase == Phase::Editing) {
-                    // 优先判断工具栏点击
+                    // 优先判断工具栏点击（在 WM_LBUTTONUP 释放于同一按钮时才触发，防止误点退出及松开事件穿透）
                     if (PointInRect(pt, m_toolbarRect)) {
-                        for (const auto& b : m_toolbarBtns) {
-                            if (PointInRect(pt, b.rect)) {
-                                HandleToolbarClick(b.action);
-                                return 0;
+                        m_pressedToolbarBtn = -1;
+                        for (int i = 0; i < static_cast<int>(m_toolbarBtns.size()); ++i) {
+                            if (PointInRect(pt, m_toolbarBtns[i].rect)) {
+                                m_pressedToolbarBtn = i;
+                                break;
                             }
                         }
                         return 0;
@@ -1118,6 +1125,16 @@ private:
                 POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
                 m_cursorLocal = pt;
 
+                if (m_pressedToolbarBtn >= 0) {
+                    int idx = m_pressedToolbarBtn;
+                    m_pressedToolbarBtn = -1;
+                    if (m_phase == Phase::Editing && idx < static_cast<int>(m_toolbarBtns.size()) &&
+                        PointInRect(pt, m_toolbarBtns[idx].rect)) {
+                        HandleToolbarClick(m_toolbarBtns[idx].action);
+                    }
+                    return 0;
+                }
+
                 if (m_phase == Phase::Selecting) {
                     ReleaseCapture();
                     RECT r = NormalizeRect(m_selectAnchor, pt);
@@ -1167,18 +1184,32 @@ private:
 
             case WM_LBUTTONDBLCLK: {
                 POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
-                if (m_phase == Phase::Editing && PointInRect(pt, m_selRect) &&
-                    !PointInRect(pt, m_toolbarRect) && !PointInRect(pt, m_subBarRect) &&
-                    m_tool != ToolType::Text) {
+                if (m_phase == Phase::Editing && m_tool == ToolType::None && !m_textEdit &&
+                    PointInRect(pt, m_selRect) &&
+                    !PointInRect(pt, m_toolbarRect) && !PointInRect(pt, m_subBarRect)) {
                     ActionCopyAndFinish();
                     return 0;
                 }
-                return 0;
+                // 使用标注工具（如序号标记）或连点工具栏按钮时，按普通左键按下处理，不误触发双击完成退出
+                return HandleMessage(WM_LBUTTONDOWN, wParam, lParam);
             }
 
+            case WM_RBUTTONDOWN:
+                m_rbuttonDown = true;
+                return 0;
+
             case WM_RBUTTONUP: {
+                if (!m_rbuttonDown) return 0;
+                m_rbuttonDown = false;
                 if (m_textEdit) {
                     CancelTextEdit();
+                    Redraw();
+                    return 0;
+                }
+                if (m_phase == Phase::Selecting) {
+                    if (GetCapture() == m_hwnd) ReleaseCapture();
+                    m_phase = Phase::Hovering;
+                    UpdateHoverWindow(m_cursorLocal);
                     Redraw();
                     return 0;
                 }
@@ -1189,6 +1220,7 @@ private:
                     m_annotations.clear();
                     m_redoStack.clear();
                     m_stepCounter = 1;
+                    m_pressedToolbarBtn = -1;
                     UpdateHoverWindow(m_cursorLocal);
                     Redraw();
                     return 0;
@@ -1332,6 +1364,8 @@ private:
     int m_hoverBtnIdx = -1;
     int m_hoverColorIdx = -1;
     int m_hoverSizeIdx = -1;
+    int m_pressedToolbarBtn = -1;
+    bool m_rbuttonDown = false;
 
     HWND m_textEdit = nullptr;
     HFONT m_textFont = nullptr;

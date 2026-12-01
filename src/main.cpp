@@ -22,6 +22,7 @@ enum : UINT {
 
 enum : UINT_PTR {
     TIMER_DELAY_CAPTURE = 1001,
+    TIMER_HOTKEY_RETRY  = 1002,
 };
 
 enum : int {
@@ -60,11 +61,15 @@ static constexpr HotkeyPreset kHotkeyPresets[] = {
 };
 
 HWND g_hostWnd = nullptr;
+HICON g_appIconLarge = nullptr;
 HICON g_trayIcon = nullptr;
 NOTIFYICONDATAW g_nid = {};
 UINT g_wakeupMsg = 0;
 UINT g_taskbarCreatedMsg = 0;
 int g_hotkeyIdx = 0;
+int g_preferredHotkeyIdx = 0;
+bool g_hotkeyRegistered = false;
+int g_hotkeyRetryLeft = 0;
 std::wstring g_configPath;
 std::unique_ptr<snap::ScrollCaptureSession> g_scrollSession;
 std::unique_ptr<snap::CaptureOverlay> g_overlay;
@@ -74,28 +79,45 @@ std::unique_ptr<snap::CaptureOverlay> g_overlay;
 // ============================================================
 std::wstring GetConfigPath() {
     wchar_t base[MAX_PATH] = {};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, base))) {
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, base)) && base[0] != L'\0') {
         std::wstring dir = std::wstring(base) + L"\\SnapTool";
         SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
         return dir + L"\\config.ini";
     }
-    return L"SnapTool.ini";
+    // 回退到程序同目录，避免无路径前缀时 WritePrivateProfileStringW 写入 Windows 目录失败
+    wchar_t exePath[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+        std::wstring p(exePath);
+        size_t pos = p.find_last_of(L"\\/");
+        if (pos != std::wstring::npos) {
+            return p.substr(0, pos + 1) + L"SnapTool.ini";
+        }
+    }
+    return L".\\SnapTool.ini";
 }
 
 void LoadConfig() {
     wchar_t key[64] = {};
     GetPrivateProfileStringW(L"Settings", L"Hotkey", L"ctrl_alt_a", key, _countof(key), g_configPath.c_str());
-    g_hotkeyIdx = 0;
+    g_preferredHotkeyIdx = 0;
     for (int i = 0; i < static_cast<int>(_countof(kHotkeyPresets)); ++i) {
         if (_wcsicmp(key, kHotkeyPresets[i].iniKey) == 0) {
-            g_hotkeyIdx = i;
+            g_preferredHotkeyIdx = i;
             break;
         }
     }
+    g_hotkeyIdx = g_preferredHotkeyIdx;
 }
 
 void SaveConfig() {
-    WritePrivateProfileStringW(L"Settings", L"Hotkey", kHotkeyPresets[g_hotkeyIdx].iniKey, g_configPath.c_str());
+    size_t pos = g_configPath.find_last_of(L"\\/");
+    if (pos != std::wstring::npos) {
+        std::wstring dir = g_configPath.substr(0, pos);
+        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    }
+    WritePrivateProfileStringW(L"Settings", L"Hotkey", kHotkeyPresets[g_preferredHotkeyIdx].iniKey, g_configPath.c_str());
+    // 立即将 INI 缓存刷入磁盘，防止异常关机/重启丢失配置
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, g_configPath.c_str());
 }
 
 bool IsAutoStartEnabled() {
@@ -125,70 +147,6 @@ void ToggleAutoStart() {
 }
 
 // ============================================================
-// 动态绘制高清 32x32 蓝色取景框托盘图标（零外部资源）
-// ============================================================
-HICON CreateAppIcon() {
-    const int W = 32, H = 32;
-    BITMAPV5HEADER bi = {};
-    bi.bV5Size = sizeof(bi);
-    bi.bV5Width = W;
-    bi.bV5Height = -H;
-    bi.bV5Planes = 1;
-    bi.bV5BitCount = 32;
-    bi.bV5Compression = BI_BITFIELDS;
-    bi.bV5RedMask   = 0x00FF0000;
-    bi.bV5GreenMask = 0x0000FF00;
-    bi.bV5BlueMask  = 0x000000FF;
-    bi.bV5AlphaMask = 0xFF000000;
-
-    uint32_t* pixels = nullptr;
-    HDC hdc = GetDC(nullptr);
-    HBITMAP hColor = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi),
-                                      DIB_RGB_COLORS, reinterpret_cast<void**>(&pixels), nullptr, 0);
-    ReleaseDC(nullptr, hdc);
-    if (!hColor || !pixels) return LoadIconW(nullptr, IDI_APPLICATION);
-
-    memset(pixels, 0, W * H * sizeof(uint32_t));
-    auto put = [&](int x, int y, uint32_t argb) {
-        if (x >= 0 && x < W && y >= 0 && y < H) pixels[y * W + x] = argb;
-    };
-
-    for (int y = 2; y < H - 2; ++y) {
-        for (int x = 2; x < W - 2; ++x) {
-            int dx = (x < 7) ? (7 - x) : (x > 24 ? x - 24 : 0);
-            int dy = (y < 7) ? (7 - y) : (y > 24 ? y - 24 : 0);
-            if (dx * dx + dy * dy <= 25) {
-                int r = 20 + (y * 16) / H;
-                int g = 128 + (y * 36) / H;
-                int b = 250 - (y * 20) / H;
-                put(x, y, 0xFF000000u | (r << 16) | (g << 8) | b);
-            }
-        }
-    }
-
-    const uint32_t kWhite = 0xFFFFFFFFu;
-    for (int i = 0; i < 6; ++i) {
-        for (int t = 0; t < 2; ++t) {
-            put(7 + i, 7 + t, kWhite);  put(7 + t, 7 + i, kWhite);
-            put(24 - i, 7 + t, kWhite); put(24 - t, 7 + i, kWhite);
-            put(7 + i, 24 - t, kWhite); put(7 + t, 24 - i, kWhite);
-            put(24 - i, 24 - t, kWhite); put(24 - t, 24 - i, kWhite);
-        }
-    }
-    for (int i = -3; i <= 3; ++i) {
-        put(16 + i, 15, kWhite); put(16 + i, 16, kWhite);
-        put(15, 16 + i, kWhite); put(16, 16 + i, kWhite);
-    }
-
-    HBITMAP hMask = CreateBitmap(W, H, 1, 1, nullptr);
-    ICONINFO ii = { TRUE, 0, 0, hMask, hColor };
-    HICON hIcon = CreateIconIndirect(&ii);
-    DeleteObject(hColor);
-    DeleteObject(hMask);
-    return hIcon ? hIcon : LoadIconW(nullptr, IDI_APPLICATION);
-}
-
-// ============================================================
 // 托盘提示与全局热键
 // ============================================================
 void AddTrayIcon() {
@@ -204,7 +162,8 @@ void AddTrayIcon() {
 }
 
 void UpdateTrayTooltip() {
-    std::wstring tip = std::wstring(kAppTitle) + L"\n快捷键: " + kHotkeyPresets[g_hotkeyIdx].label;
+    std::wstring tip = std::wstring(kAppTitle) + L"\n快捷键: " +
+        (g_hotkeyRegistered ? kHotkeyPresets[g_hotkeyIdx].label : L"未注册（被占用）");
     wcsncpy_s(g_nid.szTip, tip.c_str(), _TRUNCATE);
     g_nid.uFlags = NIF_TIP;
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
@@ -213,20 +172,44 @@ void UpdateTrayTooltip() {
 void ShowTrayBalloon(const wchar_t* title, const wchar_t* text) {
     NOTIFYICONDATAW nid = g_nid;
     nid.uFlags = NIF_INFO;
-    nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+    nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND;
+    nid.hBalloonIcon = g_appIconLarge;
     wcsncpy_s(nid.szInfoTitle, title, _TRUNCATE);
     wcsncpy_s(nid.szInfo, text, _TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
-bool ApplyHotkey(int idx, bool notify) {
+bool ApplyHotkey(int idx, bool notify, bool persist = true) {
     if (idx < 0 || idx >= static_cast<int>(_countof(kHotkeyPresets))) return false;
-    UnregisterHotKey(g_hostWnd, HOTKEY_ID);
 
     const auto& p = kHotkeyPresets[idx];
+    if (g_hotkeyRegistered && idx == g_hotkeyIdx) {
+        if (persist) {
+            g_preferredHotkeyIdx = idx;
+            g_hotkeyRetryLeft = 0;
+            KillTimer(g_hostWnd, TIMER_HOTKEY_RETRY);
+            SaveConfig();
+        }
+        UpdateTrayTooltip();
+        if (notify) {
+            std::wstring msg = std::wstring(L"截图快捷键已切换为：") + p.label;
+            ShowTrayBalloon(kAppTitle, msg.c_str());
+        }
+        return true;
+    }
+
+    int prevIdx = g_hotkeyIdx;
+    bool hadRegistered = g_hotkeyRegistered;
+    if (hadRegistered) {
+        UnregisterHotKey(g_hostWnd, HOTKEY_ID);
+        g_hotkeyRegistered = false;
+    }
+
     if (!RegisterHotKey(g_hostWnd, HOTKEY_ID, p.modifiers | MOD_NOREPEAT, p.vk)) {
-        const auto& old = kHotkeyPresets[g_hotkeyIdx];
-        RegisterHotKey(g_hostWnd, HOTKEY_ID, old.modifiers | MOD_NOREPEAT, old.vk);
+        if (hadRegistered && prevIdx != idx) {
+            const auto& old = kHotkeyPresets[prevIdx];
+            g_hotkeyRegistered = (RegisterHotKey(g_hostWnd, HOTKEY_ID, old.modifiers | MOD_NOREPEAT, old.vk) != FALSE);
+        }
         if (notify) {
             std::wstring msg = std::wstring(L"快捷键 ") + p.label + L" 已被其他程序占用，请更换其他组合。";
             ShowTrayBalloon(kAppTitle, msg.c_str());
@@ -234,8 +217,14 @@ bool ApplyHotkey(int idx, bool notify) {
         return false;
     }
 
+    g_hotkeyRegistered = true;
     g_hotkeyIdx = idx;
-    SaveConfig();
+    if (persist) {
+        g_preferredHotkeyIdx = idx;
+        g_hotkeyRetryLeft = 0;
+        KillTimer(g_hostWnd, TIMER_HOTKEY_RETRY);
+        SaveConfig();
+    }
     UpdateTrayTooltip();
     if (notify) {
         std::wstring msg = std::wstring(L"截图快捷键已切换为：") + p.label;
@@ -248,7 +237,9 @@ void ShowTrayMenu(HWND hwnd) {
     HMENU hMenu = CreatePopupMenu();
     HMENU hHotkeys = CreatePopupMenu();
 
-    std::wstring capLabel = std::wstring(L"立即截图 (") + kHotkeyPresets[g_hotkeyIdx].label + L")";
+    std::wstring capLabel = g_hotkeyRegistered
+        ? (std::wstring(L"立即截图 (") + kHotkeyPresets[g_hotkeyIdx].label + L")")
+        : L"立即截图 (快捷键未注册)";
     AppendMenuW(hMenu, MF_STRING, IDM_CAPTURE_NOW, capLabel.c_str());
     SetMenuDefaultItem(hMenu, IDM_CAPTURE_NOW, FALSE);
     AppendMenuW(hMenu, MF_STRING, IDM_CAPTURE_DELAY_3S, L"延时 3 秒截图");
@@ -264,7 +255,7 @@ void ShowTrayMenu(HWND hwnd) {
 
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     for (int i = 0; i < static_cast<int>(_countof(kHotkeyPresets)); ++i) {
-        UINT flags = MF_STRING | (i == g_hotkeyIdx ? MF_CHECKED : 0);
+        UINT flags = MF_STRING | ((g_hotkeyRegistered && i == g_hotkeyIdx) ? MF_CHECKED : 0);
         AppendMenuW(hHotkeys, flags, kHotkeyPresets[i].menuId, kHotkeyPresets[i].label);
     }
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hHotkeys), L"快捷键设置");
@@ -312,6 +303,18 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 KillTimer(hwnd, TIMER_DELAY_CAPTURE);
                 if (g_scrollSession && g_scrollSession->IsActive()) g_scrollSession->Close();
                 if (g_overlay) g_overlay->Start();
+            } else if (wParam == TIMER_HOTKEY_RETRY) {
+                if (g_hotkeyRegistered && g_hotkeyIdx == g_preferredHotkeyIdx) {
+                    g_hotkeyRetryLeft = 0;
+                    KillTimer(hwnd, TIMER_HOTKEY_RETRY);
+                } else if (ApplyHotkey(g_preferredHotkeyIdx, false, false)) {
+                    g_hotkeyRetryLeft = 0;
+                    KillTimer(hwnd, TIMER_HOTKEY_RETRY);
+                    std::wstring msg = std::wstring(L"原快捷键 ") + kHotkeyPresets[g_preferredHotkeyIdx].label + L" 已恢复可用。";
+                    ShowTrayBalloon(kAppTitle, msg.c_str());
+                } else if (--g_hotkeyRetryLeft <= 0) {
+                    KillTimer(hwnd, TIMER_HOTKEY_RETRY);
+                }
             }
             return 0;
 
@@ -363,7 +366,11 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_DELAY_CAPTURE);
-            UnregisterHotKey(hwnd, HOTKEY_ID);
+            KillTimer(hwnd, TIMER_HOTKEY_RETRY);
+            if (g_hotkeyRegistered) {
+                UnregisterHotKey(hwnd, HOTKEY_ID);
+                g_hotkeyRegistered = false;
+            }
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             if (g_scrollSession) g_scrollSession->Close();
             if (g_overlay) g_overlay->Close();
@@ -514,6 +521,144 @@ int RunSelfTest(HINSTANCE hInst) {
                 }
             }
         }
+
+        // 回归测试 1：小幅上滑、停顿、继续回退、再下滑经过已拼接区后接续（不能重复拼接）
+        {
+            int dy = 0;
+            auto fUp1 = makeFrame(150);
+            auto fUp2 = makeFrame(100);
+            auto fBack1 = makeFrame(160);
+            auto fNext1 = makeFrame(280);
+            if (stitcher.AppendFrame(fUp1.data(), W, H, &dy) != snap::StitchResult::ScrolledUp || dy != 0) return 30;
+            if (stitcher.Height() != H + 210) return 31;
+            if (stitcher.AppendFrame(fUp1.data(), W, H, &dy) != snap::StitchResult::NoChange || dy != 0) return 32;
+            if (stitcher.AppendFrame(fUp2.data(), W, H, &dy) != snap::StitchResult::ScrolledUp || dy != 0) return 33;
+            if (stitcher.AppendFrame(fBack1.data(), W, H, &dy) != snap::StitchResult::ScrolledUp || dy != 0) return 34;
+            if (stitcher.Height() != H + 210) return 35;
+            if (stitcher.AppendFrame(f3.data(), W, H, &dy) != snap::StitchResult::NoChange || dy != 0) return 36;
+            if (stitcher.AppendFrame(fNext1.data(), W, H, &dy) != snap::StitchResult::Stitched || dy != 70) return 37;
+            if (stitcher.Height() != H + 280) return 38;
+        }
+
+        // 回归测试 2：大幅向上跳跃超过一屏（回到顶部 0）再平滑下滑接续 + 逐像素校验无重复/错位
+        {
+            int dy = 0;
+            auto fJump0 = makeFrame(0);
+            auto fMid1 = makeFrame(90);
+            auto fMid2 = makeFrame(180);
+            auto fMid3 = makeFrame(250);
+            auto fNext2 = makeFrame(340);
+            if (stitcher.AppendFrame(fJump0.data(), W, H, &dy) != snap::StitchResult::ScrolledUp || dy != 0) return 39;
+            if (stitcher.AppendFrame(fMid1.data(), W, H, &dy) != snap::StitchResult::ScrolledUp || dy != 0) return 40;
+            if (stitcher.AppendFrame(fMid2.data(), W, H, &dy) != snap::StitchResult::ScrolledUp || dy != 0) return 41;
+            if (stitcher.AppendFrame(fMid3.data(), W, H, &dy) != snap::StitchResult::ScrolledUp || dy != 0) return 42;
+            if (stitcher.Height() != H + 280) return 43;
+            if (stitcher.AppendFrame(fNext2.data(), W, H, &dy) != snap::StitchResult::Stitched || dy != 60) return 44;
+            if (stitcher.Height() != H + 340) return 45;
+
+            for (int k = 0; k < 340 + kScrollH; ++k) {
+                for (int x = 20; x < W - 20; ++x) {
+                    if (stitcher.Pixels()[static_cast<size_t>(kTop + k) * W + x] != doc[static_cast<size_t>(k) * W + x]) {
+                        return 46;
+                    }
+                }
+            }
+        }
+
+        // 回归测试 3：白底稀疏文本页面（90%+ 白色背景）向上滚动不能误判为正向偏移而重复拼接
+        {
+            const int kSparseH = 950;
+            std::vector<uint32_t> sparseDoc(static_cast<size_t>(W) * kSparseH, 0xFFFFFFFFu);
+            for (int line = 0; line < kSparseH / 22; ++line) {
+                int baseY = line * 22 + 6;
+                uint32_t seed = static_cast<uint32_t>(line * 2654435761u + 17u);
+                int textW = 60 + static_cast<int>(seed % 160);
+                int startX = 24 + static_cast<int>((seed >> 8) % 36);
+                for (int dyLine = 0; dyLine < 7 && baseY + dyLine < kSparseH; ++dyLine) {
+                    for (int x = startX; x < startX + textW && x < W - 32; ++x) {
+                        uint32_t hBit = seed ^ (static_cast<uint32_t>(x) * 2654435761u) ^ (static_cast<uint32_t>(dyLine) * 2246822519u);
+                        hBit ^= (hBit >> 16);
+                        if ((hBit & 3u) == 0u) {
+                            sparseDoc[static_cast<size_t>(baseY + dyLine) * W + x] = 0xFF222222u;
+                        }
+                    }
+                }
+            }
+            auto makeSparseFrame = [&](int scrollOffset) {
+                std::vector<uint32_t> f(static_cast<size_t>(W) * H);
+                memcpy(f.data(), sparseDoc.data() + static_cast<size_t>(scrollOffset) * W,
+                       static_cast<size_t>(W) * H * sizeof(uint32_t));
+                return f;
+            };
+
+            snap::ScrollStitcher spStitcher;
+            int dy = 0;
+            auto s0 = makeSparseFrame(0);
+            auto s1 = makeSparseFrame(80);
+            auto s2 = makeSparseFrame(160);
+            auto sUp1 = makeSparseFrame(110);
+            auto sUp2 = makeSparseFrame(40);
+            auto sDown1 = makeSparseFrame(120);
+            auto sDown2 = makeSparseFrame(220);
+            auto sFar = makeSparseFrame(650);
+
+            if (spStitcher.AppendFrame(s0.data(), W, H) != snap::StitchResult::FirstFrame) return 47;
+            if (spStitcher.AppendFrame(s1.data(), W, H, &dy) != snap::StitchResult::Stitched || dy != 80) return 48;
+            if (spStitcher.AppendFrame(s2.data(), W, H, &dy) != snap::StitchResult::Stitched || dy != 80) return 49;
+            if (spStitcher.AppendFrame(sUp1.data(), W, H, &dy) != snap::StitchResult::ScrolledUp || dy != 0) return 50;
+            if (spStitcher.AppendFrame(sUp2.data(), W, H, &dy) != snap::StitchResult::ScrolledUp || dy != 0) return 51;
+            if (spStitcher.AppendFrame(sDown1.data(), W, H, &dy) != snap::StitchResult::ScrolledUp || dy != 0) return 52;
+            if (spStitcher.Height() != H + 160) return 53;
+            if (spStitcher.AppendFrame(sDown2.data(), W, H, &dy) != snap::StitchResult::Stitched || dy != 60) return 54;
+            if (spStitcher.Height() != H + 220) return 55;
+            if (spStitcher.AppendFrame(sFar.data(), W, H, &dy) != snap::StitchResult::MatchFailed || dy != 0) return 56;
+            if (spStitcher.Height() != H + 220) return 57;
+        }
+
+        // 回归测试 4：首帧之后立刻向上滚动，再回到原位并向下接续
+        {
+            snap::ScrollStitcher topStitcher;
+            int dy = 0;
+            auto t0 = makeFrame(100);
+            auto tUp = makeFrame(40);
+            auto tNext = makeFrame(170);
+            if (topStitcher.AppendFrame(t0.data(), W, H) != snap::StitchResult::FirstFrame) return 58;
+            if (topStitcher.AppendFrame(tUp.data(), W, H, &dy) != snap::StitchResult::ScrolledUp || dy != 0) return 59;
+            if (topStitcher.Height() != H) return 60;
+            if (topStitcher.AppendFrame(t0.data(), W, H, &dy) != snap::StitchResult::NoChange || dy != 0) return 61;
+            if (topStitcher.AppendFrame(tNext.data(), W, H, &dy) != snap::StitchResult::Stitched || dy != 70) return 62;
+            if (topStitcher.Height() != H + 70) return 63;
+        }
+    }
+
+    // 回归测试 5：快捷键配置持久化读写，以及临时回退不覆盖已保存配置
+    {
+        wchar_t tmpDir[MAX_PATH] = {};
+        if (GetTempPathW(MAX_PATH, tmpDir) > 0) {
+            std::wstring prevPath = g_configPath;
+            int prevPref = g_preferredHotkeyIdx;
+            int prevActive = g_hotkeyIdx;
+
+            wchar_t tmpIni[MAX_PATH] = {};
+            swprintf_s(tmpIni, L"%sSnapTool_selftest_%lu.ini", tmpDir, GetCurrentProcessId());
+            g_configPath = tmpIni;
+            DeleteFileW(tmpIni);
+
+            g_preferredHotkeyIdx = 2; // F1
+            g_hotkeyIdx = 0;          // 模拟当前活动热键临时回退到 Ctrl+Alt+A
+            SaveConfig();
+
+            g_preferredHotkeyIdx = 0;
+            g_hotkeyIdx = 0;
+            LoadConfig();
+            DeleteFileW(tmpIni);
+
+            bool ok = (g_preferredHotkeyIdx == 2 && g_hotkeyIdx == 2);
+            g_configPath = prevPath;
+            g_preferredHotkeyIdx = prevPref;
+            g_hotkeyIdx = prevActive;
+            if (!ok) return 64;
+        }
     }
 
     return 0;
@@ -563,10 +708,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     g_configPath = GetConfigPath();
     LoadConfig();
 
+    g_appIconLarge = snap::LoadAppIcon(hInst, false);
+    g_trayIcon = snap::LoadAppIcon(hInst, true);
+
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = HostWndProc;
     wc.hInstance = hInst;
+    wc.hIcon = g_appIconLarge;
+    wc.hIconSm = g_trayIcon;
     wc.lpszClassName = kHostWndClass;
     RegisterClassExW(&wc);
 
@@ -579,21 +729,29 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     g_scrollSession = std::make_unique<snap::ScrollCaptureSession>(hInst);
     g_overlay = std::make_unique<snap::CaptureOverlay>(hInst, g_scrollSession.get());
-    g_trayIcon = CreateAppIcon();
     AddTrayIcon();
 
-    bool hkOk = ApplyHotkey(g_hotkeyIdx, false);
+    bool hkOk = ApplyHotkey(g_preferredHotkeyIdx, false, false);
+    bool usedFallback = false;
     if (!hkOk) {
+        // 启动时首选快捷键被占用：仅临时回退，不覆盖用户保存的配置，并短暂重试以应对开机竞态
         for (int i = 0; i < static_cast<int>(_countof(kHotkeyPresets)); ++i) {
-            if (i != g_hotkeyIdx && ApplyHotkey(i, false)) {
+            if (i != g_preferredHotkeyIdx && ApplyHotkey(i, false, false)) {
                 hkOk = true;
+                usedFallback = true;
                 break;
             }
         }
+        g_hotkeyRetryLeft = 8;
+        SetTimer(g_hostWnd, TIMER_HOTKEY_RETRY, 2000, nullptr);
     }
 
-    if (hkOk) {
+    if (hkOk && !usedFallback) {
         std::wstring tip = std::wstring(L"已就绪，按 ") + kHotkeyPresets[g_hotkeyIdx].label + L" 开始截图。";
+        ShowTrayBalloon(kAppTitle, tip.c_str());
+    } else if (hkOk && usedFallback) {
+        std::wstring tip = std::wstring(L"原快捷键 ") + kHotkeyPresets[g_preferredHotkeyIdx].label +
+            L" 暂被占用，已临时使用 " + kHotkeyPresets[g_hotkeyIdx].label + L"（原配置已保留）。";
         ShowTrayBalloon(kAppTitle, tip.c_str());
     } else {
         ShowTrayBalloon(kAppTitle, L"默认快捷键均被占用，请点击托盘图标打开菜单切换快捷键。");
@@ -611,7 +769,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     g_overlay.reset();
     g_scrollSession.reset();
-    if (g_trayIcon) DestroyIcon(g_trayIcon);
     if (hMutex) CloseHandle(hMutex);
     Gdiplus::GdiplusShutdown(gdipToken);
     return 0;
