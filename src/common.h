@@ -262,6 +262,111 @@ inline bool CaptureVirtualScreen(ScreenCaptureData& out, HWND excludeHwnd = null
 // ============================================================
 // 剪贴板与文件保存
 // ============================================================
+static constexpr size_t kMaxClipboardTempFiles = 10;
+
+inline std::wstring GetClipboardTempDir() {
+    wchar_t tmpBase[MAX_PATH] = {};
+    DWORD len = GetTempPathW(MAX_PATH, tmpBase);
+    if (len == 0 || len >= MAX_PATH) return L"";
+
+    std::wstring dir(tmpBase, len);
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) {
+        dir.pop_back();
+    }
+    dir += L"\\SnapTool";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+inline void CleanupClipboardTempFiles(size_t keepCount = kMaxClipboardTempFiles) {
+    std::wstring dir = GetClipboardTempDir();
+    if (dir.empty()) return;
+
+    struct TempFileEntry {
+        uint64_t writeTime;
+        std::wstring path;
+    };
+    std::vector<TempFileEntry> files;
+
+    std::wstring pattern = dir + L"\\SnapTool_*.png";
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        ULARGE_INTEGER uli = {};
+        uli.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+        uli.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+        files.push_back({ uli.QuadPart, dir + L"\\" + fd.cFileName });
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+
+    if (files.size() <= keepCount) return;
+
+    std::sort(files.begin(), files.end(), [](const TempFileEntry& a, const TempFileEntry& b) {
+        if (a.writeTime != b.writeTime) return a.writeTime > b.writeTime;
+        return a.path > b.path;
+    });
+
+    for (size_t i = keepCount; i < files.size(); ++i) {
+        DeleteFileW(files[i].path.c_str());
+    }
+}
+
+inline bool SaveBitmapToClipboardTempFile(Gdiplus::Bitmap* bmp, std::wstring& outPath) {
+    outPath.clear();
+    if (!bmp) return false;
+
+    std::wstring dir = GetClipboardTempDir();
+    if (dir.empty()) return false;
+
+    CLSID pngClsid = {};
+    if (!GetEncoderClsid(L"image/png", &pngClsid)) return false;
+
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    wchar_t baseName[64] = {};
+    swprintf_s(baseName, L"SnapTool_%04d%02d%02d_%02d%02d%02d",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+
+    std::wstring candidate = dir + L"\\" + baseName + L".png";
+    for (int seq = 1; seq <= 99 && GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES; ++seq) {
+        wchar_t suffixed[80] = {};
+        swprintf_s(suffixed, L"%s_%d.png", baseName, seq);
+        candidate = dir + L"\\" + suffixed;
+    }
+
+    if (bmp->Save(candidate.c_str(), &pngClsid, nullptr) != Gdiplus::Ok) {
+        DeleteFileW(candidate.c_str());
+        return false;
+    }
+
+    outPath = std::move(candidate);
+    CleanupClipboardTempFiles(kMaxClipboardTempFiles);
+    return true;
+}
+
+inline HGLOBAL CreateDropFilesHandle(const std::wstring& filePath) {
+    if (filePath.empty()) return nullptr;
+    size_t pathBytes = (filePath.size() + 2) * sizeof(wchar_t); // 双 '\0' 结尾
+    size_t totalBytes = sizeof(DROPFILES) + pathBytes;
+    HGLOBAL hDrop = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, totalBytes);
+    if (!hDrop) return nullptr;
+
+    auto* pBuf = static_cast<uint8_t*>(GlobalLock(hDrop));
+    if (!pBuf) {
+        GlobalFree(hDrop);
+        return nullptr;
+    }
+    auto* df = reinterpret_cast<DROPFILES*>(pBuf);
+    df->pFiles = sizeof(DROPFILES);
+    df->fWide = TRUE;
+    memcpy(pBuf + sizeof(DROPFILES), filePath.c_str(), (filePath.size() + 1) * sizeof(wchar_t));
+    GlobalUnlock(hDrop);
+    return hDrop;
+}
+
 inline bool CopyTextToClipboard(HWND owner, const std::wstring& text) {
     if (!OpenClipboard(owner)) return false;
     EmptyClipboard();
@@ -328,15 +433,56 @@ inline bool CopyGdipBitmapToClipboard(HWND owner, Gdiplus::Bitmap* bmp) {
     GlobalUnlock(hMem);
     bmp->UnlockBits(&bd);
 
+    // 同步落盘到 %TEMP%\SnapTool\ 并构造 CF_HDROP，使资源管理器/桌面右键可直接“粘贴”为 PNG 文件
+    HGLOBAL hDrop = nullptr;
+    HGLOBAL hDropEffect = nullptr;
+    UINT fmtDropEffect = 0;
+    std::wstring tempPngPath;
+    if (SaveBitmapToClipboardTempFile(bmp, tempPngPath)) {
+        hDrop = CreateDropFilesHandle(tempPngPath);
+        if (hDrop) {
+            fmtDropEffect = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+            if (fmtDropEffect != 0) {
+                hDropEffect = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+                if (hDropEffect) {
+                    auto* pEffect = static_cast<DWORD*>(GlobalLock(hDropEffect));
+                    if (pEffect) {
+                        *pEffect = DROPEFFECT_COPY;
+                        GlobalUnlock(hDropEffect);
+                    } else {
+                        GlobalFree(hDropEffect);
+                        hDropEffect = nullptr;
+                    }
+                }
+            }
+        }
+    }
+
     if (!OpenClipboard(owner)) {
         GlobalFree(hMem);
+        if (hDrop) GlobalFree(hDrop);
+        if (hDropEffect) GlobalFree(hDropEffect);
         return false;
     }
     EmptyClipboard();
     if (!SetClipboardData(CF_DIB, hMem)) {
         GlobalFree(hMem);
+        if (hDrop) GlobalFree(hDrop);
+        if (hDropEffect) GlobalFree(hDropEffect);
         CloseClipboard();
         return false;
+    }
+    if (hDrop) {
+        if (!SetClipboardData(CF_HDROP, hDrop)) {
+            GlobalFree(hDrop);
+            if (hDropEffect) GlobalFree(hDropEffect);
+        } else if (hDropEffect) {
+            if (!SetClipboardData(fmtDropEffect, hDropEffect)) {
+                GlobalFree(hDropEffect);
+            }
+        }
+    } else if (hDropEffect) {
+        GlobalFree(hDropEffect);
     }
     CloseClipboard();
     return true;
