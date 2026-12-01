@@ -77,6 +77,22 @@ public:
         return static_cast<int>(s_instances.size());
     }
 
+    static int GetClickThroughCount() {
+        int count = 0;
+        for (auto* p : s_instances) {
+            if (p && p->m_clickThrough) ++count;
+        }
+        return count;
+    }
+
+    static void ClearAllClickThrough() {
+        for (auto* p : s_instances) {
+            if (p && p->m_clickThrough) {
+                p->SetClickThrough(false);
+            }
+        }
+    }
+
     static void CloseAll() {
         auto copy = s_instances;
         for (auto* p : copy) {
@@ -93,6 +109,7 @@ private:
         IDM_PIN_SAVE = 3002,
         IDM_PIN_RESET_SCALE = 3003,
         IDM_PIN_TOGGLE_ALPHA = 3004,
+        IDM_PIN_CLICK_THROUGH = 3007,
         IDM_PIN_CLOSE = 3005,
         IDM_PIN_CLOSE_ALL = 3006,
     };
@@ -135,6 +152,25 @@ private:
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 
+    void SetClickThrough(bool enable) {
+        if (m_clickThrough == enable || !m_hwnd) return;
+        m_clickThrough = enable;
+        LONG_PTR ex = GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE);
+        if (enable) {
+            ex |= WS_EX_TRANSPARENT;
+            if (m_alpha == 255) {
+                m_alpha = 180;
+                SetLayeredWindowAttributes(m_hwnd, 0, m_alpha, LWA_ALPHA);
+            }
+        } else {
+            ex &= ~WS_EX_TRANSPARENT;
+        }
+        SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, ex);
+        SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+
     void ShowContextMenu(POINT screenPt) {
         HMENU hMenu = CreatePopupMenu();
         AppendMenuW(hMenu, MF_STRING, IDM_PIN_COPY, L"复制图片 (Ctrl+C / 双击)");
@@ -144,6 +180,7 @@ private:
         swprintf_s(scaleText, L"恢复原始大小 (当前 %d%%)", static_cast<int>(std::round(m_scale * 100.0f)));
         AppendMenuW(hMenu, MF_STRING, IDM_PIN_RESET_SCALE, scaleText);
         AppendMenuW(hMenu, MF_STRING | (m_alpha < 255 ? MF_CHECKED : 0), IDM_PIN_TOGGLE_ALPHA, L"半透明显示 (Ctrl+滚轮调节)");
+        AppendMenuW(hMenu, MF_STRING, IDM_PIN_CLICK_THROUGH, L"开启鼠标穿透 (托盘菜单可取消)");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING, IDM_PIN_CLOSE, L"关闭贴图 (Esc / 中键)");
         if (s_instances.size() > 1) {
@@ -173,10 +210,12 @@ private:
                 g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
                 g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-                // 边框颜色：复制闪绿 / 悬停亮蓝 / 默认科技蓝
+                // 边框颜色：复制闪绿 / 穿透琥珀黄 / 悬停亮蓝 / 默认科技蓝
                 Gdiplus::Color borderCol = m_flashTicks > 0
                     ? Gdiplus::Color(255, 34, 197, 94)
-                    : (m_hovered ? Gdiplus::Color(255, 56, 189, 248) : Gdiplus::Color(255, 37, 99, 235));
+                    : (m_clickThrough
+                        ? Gdiplus::Color(255, 245, 158, 11)
+                        : (m_hovered ? Gdiplus::Color(255, 56, 189, 248) : Gdiplus::Color(255, 37, 99, 235)));
                 Gdiplus::SolidBrush borderBr(borderCol);
                 g.FillRectangle(&borderBr, 0, 0, cw, ch);
 
@@ -317,6 +356,9 @@ private:
                 } else if (cmd == IDM_PIN_TOGGLE_ALPHA) {
                     m_alpha = (m_alpha == 255) ? 160 : 255;
                     SetLayeredWindowAttributes(m_hwnd, 0, m_alpha, LWA_ALPHA);
+                } else if (cmd == IDM_PIN_CLICK_THROUGH) {
+                    SetClickThrough(true);
+                    NotifyUser(L"已开启贴图鼠标穿透，可在右下角托盘菜单中取消。");
                 } else if (cmd == IDM_PIN_CLOSE) {
                     DestroyWindow(m_hwnd);
                 } else if (cmd == IDM_PIN_CLOSE_ALL) {
@@ -364,6 +406,7 @@ private:
     bool m_hovered = false;
     bool m_dragging = false;
     bool m_mbuttonDown = false;
+    bool m_clickThrough = false;
     int m_flashTicks = 0;
     POINT m_dragStartCursor = {};
     POINT m_dragStartWin = {};

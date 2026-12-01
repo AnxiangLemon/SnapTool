@@ -33,8 +33,9 @@ enum : UINT {
     IDM_CAPTURE_NOW      = 2001,
     IDM_CAPTURE_DELAY_3S = 2002,
     IDM_CAPTURE_DELAY_5S = 2003,
-    IDM_PIN_CLIPBOARD    = 2004,
-    IDM_CLOSE_ALL_PINS   = 2010,
+    IDM_PIN_CLIPBOARD         = 2004,
+    IDM_CLOSE_ALL_PINS        = 2010,
+    IDM_CLEAR_PIN_PASSTHROUGH = 2011,
     IDM_HK_CTRL_ALT_A    = 2101,
     IDM_HK_ALT_A         = 2102,
     IDM_HK_F1            = 2103,
@@ -707,6 +708,12 @@ void ShowTrayMenu(HWND hwnd) {
         wchar_t pinBuf[64] = {};
         swprintf_s(pinBuf, L"关闭所有贴图 (%d)", pinCount);
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+        int ptCount = snap::PinWindow::GetClickThroughCount();
+        if (ptCount > 0) {
+            wchar_t ptBuf[64] = {};
+            swprintf_s(ptBuf, L"取消贴图鼠标穿透 (%d)", ptCount);
+            AppendMenuW(hMenu, MF_STRING, IDM_CLEAR_PIN_PASSTHROUGH, ptBuf);
+        }
         AppendMenuW(hMenu, MF_STRING, IDM_CLOSE_ALL_PINS, pinBuf);
     }
 
@@ -800,6 +807,8 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 PinFromClipboard(hwnd);
             } else if (cmd == IDM_CLOSE_ALL_PINS) {
                 snap::PinWindow::CloseAll();
+            } else if (cmd == IDM_CLEAR_PIN_PASSTHROUGH) {
+                snap::PinWindow::ClearAllClickThrough();
             } else if (cmd == IDM_HK_CUSTOM) {
                 ShowCustomHotkeyDialog(hwnd);
             } else if (cmd == IDM_AUTOSTART) {
