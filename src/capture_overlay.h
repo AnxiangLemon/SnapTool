@@ -1036,7 +1036,17 @@ private:
                 }
 
                 if (m_phase == Phase::Selecting) {
-                    m_selRect = NormalizeRect(m_selectAnchor, pt);
+                    POINT endPt = pt;
+                    if (GetKeyState(VK_SHIFT) & 0x8000) {
+                        int dx = endPt.x - m_selectAnchor.x;
+                        int dy = endPt.y - m_selectAnchor.y;
+                        int maxX = (dx >= 0) ? (m_screen.vw - m_selectAnchor.x) : m_selectAnchor.x;
+                        int maxY = (dy >= 0) ? (m_screen.vh - m_selectAnchor.y) : m_selectAnchor.y;
+                        int side = (std::min)((std::max)(std::abs(dx), std::abs(dy)), (std::min)(maxX, maxY));
+                        endPt.x = m_selectAnchor.x + (dx >= 0 ? side : -side);
+                        endPt.y = m_selectAnchor.y + (dy >= 0 ? side : -side);
+                    }
+                    m_selRect = NormalizeRect(m_selectAnchor, endPt);
                     Redraw();
                     return 0;
                 }
@@ -1088,6 +1098,27 @@ private:
                                 m_currentDraw.points.push_back(clamped);
                             }
                         } else {
+                            if (GetKeyState(VK_SHIFT) & 0x8000) {
+                                int dx = clamped.x - m_currentDraw.start.x;
+                                int dy = clamped.y - m_currentDraw.start.y;
+                                if (m_currentDraw.type == ToolType::Rect || m_currentDraw.type == ToolType::Ellipse) {
+                                    int maxX = (dx >= 0) ? (m_selRect.right - m_currentDraw.start.x) : (m_currentDraw.start.x - m_selRect.left);
+                                    int maxY = (dy >= 0) ? (m_selRect.bottom - m_currentDraw.start.y) : (m_currentDraw.start.y - m_selRect.top);
+                                    int side = (std::min)((std::max)(std::abs(dx), std::abs(dy)), (std::min)(maxX, maxY));
+                                    clamped.x = m_currentDraw.start.x + (dx >= 0 ? side : -side);
+                                    clamped.y = m_currentDraw.start.y + (dy >= 0 ? side : -side);
+                                } else if (m_currentDraw.type == ToolType::Arrow) {
+                                    double dist = std::hypot(static_cast<double>(dx), static_cast<double>(dy));
+                                    if (dist >= 1.0) {
+                                        constexpr double kStep = 3.14159265358979323846 / 4.0;
+                                        double snapped = std::round(std::atan2(static_cast<double>(dy), static_cast<double>(dx)) / kStep) * kStep;
+                                        clamped.x = m_currentDraw.start.x + static_cast<LONG>(std::round(std::cos(snapped) * dist));
+                                        clamped.y = m_currentDraw.start.y + static_cast<LONG>(std::round(std::sin(snapped) * dist));
+                                        clamped.x = (std::max)(m_selRect.left, (std::min)(clamped.x, m_selRect.right));
+                                        clamped.y = (std::max)(m_selRect.top,  (std::min)(clamped.y, m_selRect.bottom));
+                                    }
+                                }
+                            }
                             m_currentDraw.end = clamped;
                         }
                         Redraw();
@@ -1137,7 +1168,17 @@ private:
 
                 if (m_phase == Phase::Selecting) {
                     ReleaseCapture();
-                    RECT r = NormalizeRect(m_selectAnchor, pt);
+                    POINT endPt = pt;
+                    if (GetKeyState(VK_SHIFT) & 0x8000) {
+                        int dx = endPt.x - m_selectAnchor.x;
+                        int dy = endPt.y - m_selectAnchor.y;
+                        int maxX = (dx >= 0) ? (m_screen.vw - m_selectAnchor.x) : m_selectAnchor.x;
+                        int maxY = (dy >= 0) ? (m_screen.vh - m_selectAnchor.y) : m_selectAnchor.y;
+                        int side = (std::min)((std::max)(std::abs(dx), std::abs(dy)), (std::min)(maxX, maxY));
+                        endPt.x = m_selectAnchor.x + (dx >= 0 ? side : -side);
+                        endPt.y = m_selectAnchor.y + (dy >= 0 ? side : -side);
+                    }
+                    RECT r = NormalizeRect(m_selectAnchor, endPt);
                     if (RectWidth(r) < 6 && RectHeight(r) < 6) {
                         // 单击未拖拽：直接选中当前悬停的窗口
                         m_selRect = m_hoverWinRect;
