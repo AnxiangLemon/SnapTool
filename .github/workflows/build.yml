@@ -32,20 +32,27 @@ jobs:
           path: SnapTool.exe
           if-no-files-found: error
 
-      - name: Extract Release Notes from Tag
+      - name: Prepare Release Notes
         id: notes
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
-          $notes = ((git tag -l --format="%(contents)" "${{ github.ref_name }}") -join "`n").Trim()
-          if ($notes) {
-            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-            [System.IO.File]::WriteAllText((Join-Path $PWD "release_notes.md"), $notes + "`n", $utf8NoBom)
+          $notesFile = Join-Path $PWD "RELEASE_NOTES.md"
+          if ((Test-Path $notesFile) -and (Get-Item $notesFile).Length -gt 0) {
             "has_notes=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            "body_path=release_notes.md" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "body_path=RELEASE_NOTES.md" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           } else {
-            "has_notes=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            "body_path=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            git fetch --force --tags
+            $notes = ((git tag -l --format="%(contents)" "${{ github.ref_name }}") -join "`n").Trim()
+            if ($notes) {
+              $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+              [System.IO.File]::WriteAllText((Join-Path $PWD "release_notes.md"), $notes + "`n", $utf8NoBom)
+              "has_notes=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              "body_path=release_notes.md" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            } else {
+              "has_notes=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              "body_path=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            }
           }
 
       - name: Create GitHub Release (on tag push)
@@ -55,3 +62,4 @@ jobs:
           files: SnapTool.exe
           body_path: ${{ steps.notes.outputs.body_path }}
           generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
+          make_latest: true
