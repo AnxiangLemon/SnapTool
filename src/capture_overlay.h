@@ -672,7 +672,7 @@ private:
                        (m_phase == Phase::Selecting) ||
                        (m_dragMode >= DragMode::ResizeTL && m_dragMode <= DragMode::ResizeL);
         if (showMag) {
-            DrawMagnifier(g, m_screen, m_cursorLocal, m_scale);
+            DrawMagnifier(g, m_screen, m_cursorLocal, m_scale, m_colorRgbMode);
         }
 
         // 7. 顶部轻量提示条（仅悬停态或临时 Toast）
@@ -1322,12 +1322,24 @@ private:
                     }
                     return 0;
                 }
+                if (wParam == VK_SHIFT && m_phase == Phase::Hovering && (lParam & (1 << 30)) == 0) {
+                    m_colorRgbMode = !m_colorRgbMode;
+                    Redraw();
+                    return 0;
+                }
                 if (wParam == 'C' && !ctrl && m_phase == Phase::Hovering) {
                     uint32_t px = m_screen.GetPixelSafe(m_cursorLocal.x, m_cursorLocal.y);
-                    wchar_t hex[32] = {};
-                    swprintf_s(hex, L"#%02X%02X%02X", (px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF);
-                    CopyTextToClipboard(m_hwnd, hex);
-                    m_toastText = std::wstring(L"已复制色值 ") + hex + L" 到剪贴板";
+                    int r = (px >> 16) & 0xFF;
+                    int gr = (px >> 8) & 0xFF;
+                    int b = px & 0xFF;
+                    wchar_t colorStr[32] = {};
+                    if (m_colorRgbMode) {
+                        swprintf_s(colorStr, L"rgb(%d, %d, %d)", r, gr, b);
+                    } else {
+                        swprintf_s(colorStr, L"#%02X%02X%02X", r, gr, b);
+                    }
+                    CopyTextToClipboard(m_hwnd, colorStr);
+                    m_toastText = std::wstring(L"已复制色值 ") + colorStr + L" 到剪贴板";
                     SetTimer(m_hwnd, 2, 1500, nullptr);
                     Redraw();
                     return 0;
@@ -1434,6 +1446,7 @@ private:
     WNDPROC m_origEditProc = nullptr;
     POINT m_textOrigin = {};
     std::wstring m_toastText;
+    bool m_colorRgbMode = false;
 };
 
 } // namespace snap

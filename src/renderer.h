@@ -255,7 +255,7 @@ inline void AddRoundedRectPath(Gdiplus::GraphicsPath& path, float x, float y, fl
 // 绘制像素级放大镜与取色器
 // ============================================================
 inline void DrawMagnifier(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
-                          POINT cursorLocal, float scale) {
+                          POINT cursorLocal, float scale, bool rgbFormat = false) {
     const int gridCount = 11; // 11x11 采样
     const int cellPx = (std::max)(8, static_cast<int>(std::lround(12.0f * scale)));
     const int viewW = gridCount * cellPx;
@@ -322,7 +322,11 @@ inline void DrawMagnifier(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
 
     wchar_t line1[64] = {}, line2[64] = {};
     swprintf_s(line1, L"POS (%d, %d)", cursorLocal.x, cursorLocal.y);
-    swprintf_s(line2, L"#%02X%02X%02X", r, gr, b);
+    if (rgbFormat) {
+        swprintf_s(line2, L"rgb(%d,%d,%d)", r, gr, b);
+    } else {
+        swprintf_s(line2, L"#%02X%02X%02X", r, gr, b);
+    }
 
     Gdiplus::FontFamily monoFF(L"Consolas");
     Gdiplus::Font monoFont(&monoFF, 11.0f * scale, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
@@ -357,8 +361,8 @@ inline void DrawMagnifier(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
     g.DrawString(line2, -1, &monoFont,
                  Gdiplus::RectF(hexX, row2Y, (std::max)(0.0f, bx + boxW - pad - hexX), 16.0f * scale), &sf, &txtBr);
 
-    // 第 3 行：按 C 复制色值
-    g.DrawString(L"按 C 复制色值", -1, &hintFont,
+    // 第 3 行：按 C 复制 / Shift 切换格式
+    g.DrawString(rgbFormat ? L"C 复制 · Shift 切HEX" : L"C 复制 · Shift 切RGB", -1, &hintFont,
                  Gdiplus::RectF(bx + pad, infoTop + 38.0f * scale, innerW, 16.0f * scale), &sf, &hintBr);
 }
 
