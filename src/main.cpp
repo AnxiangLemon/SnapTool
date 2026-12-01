@@ -33,6 +33,7 @@ enum : UINT {
     IDM_CAPTURE_NOW      = 2001,
     IDM_CAPTURE_DELAY_3S = 2002,
     IDM_CAPTURE_DELAY_5S = 2003,
+    IDM_PIN_CLIPBOARD    = 2004,
     IDM_CLOSE_ALL_PINS   = 2010,
     IDM_HK_CTRL_ALT_A    = 2101,
     IDM_HK_ALT_A         = 2102,
@@ -665,6 +666,28 @@ void ShowCustomHotkeyDialog(HWND owner) {
     }
 }
 
+void PinFromClipboard(HWND owner) {
+    auto bmp = snap::CreateBitmapFromClipboard(owner);
+    if (!bmp) {
+        ShowTrayBalloon(kAppTitle, L"剪贴板中没有可贴图的图片或文字。");
+        return;
+    }
+    POINT pt = {};
+    GetCursorPos(&pt);
+    HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    int x = pt.x;
+    int y = pt.y;
+    if (GetMonitorInfoW(hMon, &mi)) {
+        int bw = static_cast<int>(bmp->GetWidth());
+        int bh = static_cast<int>(bmp->GetHeight());
+        x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - bw) / 2;
+        y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - bh) / 2;
+    }
+    snap::PinWindow::Create(g_hInst, std::move(bmp), x, y);
+}
+
 void ShowTrayMenu(HWND hwnd) {
     HMENU hMenu = CreatePopupMenu();
     HMENU hHotkeys = CreatePopupMenu();
@@ -677,6 +700,7 @@ void ShowTrayMenu(HWND hwnd) {
     SetMenuDefaultItem(hMenu, IDM_CAPTURE_NOW, FALSE);
     AppendMenuW(hMenu, MF_STRING, IDM_CAPTURE_DELAY_3S, L"延时 3 秒截图");
     AppendMenuW(hMenu, MF_STRING, IDM_CAPTURE_DELAY_5S, L"延时 5 秒截图");
+    AppendMenuW(hMenu, MF_STRING, IDM_PIN_CLIPBOARD, L"剪贴板贴图（图片/文字）");
 
     int pinCount = snap::PinWindow::GetCount();
     if (pinCount > 0) {
@@ -772,6 +796,8 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 SetTimer(hwnd, TIMER_DELAY_CAPTURE, 3000, nullptr);
             } else if (cmd == IDM_CAPTURE_DELAY_5S) {
                 SetTimer(hwnd, TIMER_DELAY_CAPTURE, 5000, nullptr);
+            } else if (cmd == IDM_PIN_CLIPBOARD) {
+                PinFromClipboard(hwnd);
             } else if (cmd == IDM_CLOSE_ALL_PINS) {
                 snap::PinWindow::CloseAll();
             } else if (cmd == IDM_HK_CUSTOM) {
@@ -891,7 +917,18 @@ int RunSelfTest(HINSTANCE hInst) {
         if (dropPath.empty() || GetFileAttributesW(dropPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
             return 19;
         }
+
+        // 测试从剪贴板读取图片与文字生成贴图
+        auto fromDib = snap::CreateBitmapFromClipboard(nullptr);
+        if (!fromDib || fromDib->GetWidth() != bmp->GetWidth() || fromDib->GetHeight() != bmp->GetHeight()) {
+            DeleteFileW(dropPath.c_str());
+            return 20;
+        }
         DeleteFileW(dropPath.c_str());
+
+        if (!snap::CopyTextToClipboard(nullptr, L"SnapTool 剪贴板文字贴图自测\n第二行测试")) return 21;
+        auto fromText = snap::CreateBitmapFromClipboard(nullptr);
+        if (!fromText || fromText->GetWidth() < 120 || fromText->GetHeight() < 48) return 22;
     }
 
     // 测试贴图创建与立即销毁

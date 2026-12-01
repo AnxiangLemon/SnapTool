@@ -488,6 +488,133 @@ inline bool CopyGdipBitmapToClipboard(HWND owner, Gdiplus::Bitmap* bmp) {
     return true;
 }
 
+inline std::unique_ptr<Gdiplus::Bitmap> CloneBitmap32bpp(Gdiplus::Bitmap* src) {
+    if (!src || src->GetLastStatus() != Gdiplus::Ok) return nullptr;
+    UINT w = src->GetWidth();
+    UINT h = src->GetHeight();
+    if (w == 0 || h == 0) return nullptr;
+    auto out = std::make_unique<Gdiplus::Bitmap>(static_cast<INT>(w), static_cast<INT>(h), PixelFormat32bppARGB);
+    if (!out || out->GetLastStatus() != Gdiplus::Ok) return nullptr;
+    Gdiplus::Graphics g(out.get());
+    g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+    g.DrawImage(src, 0, 0, static_cast<INT>(w), static_cast<INT>(h));
+    return out;
+}
+
+inline std::unique_ptr<Gdiplus::Bitmap> RenderTextCardBitmap(const std::wstring& rawText) {
+    // 裁剪首尾空白并限制过长文本，避免生成超大位图
+    std::wstring text = rawText;
+    while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n' || text.back() == L' ' || text.back() == L'\t')) {
+        text.pop_back();
+    }
+    if (text.empty()) return nullptr;
+    constexpr size_t kMaxChars = 2000;
+    if (text.size() > kMaxChars) {
+        text.resize(kMaxChars);
+        text += L"\n...";
+    }
+
+    Gdiplus::Bitmap probe(1, 1, PixelFormat32bppARGB);
+    Gdiplus::Graphics pg(&probe);
+    pg.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+    Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
+    Gdiplus::Font font(ff.IsAvailable() ? &ff : Gdiplus::FontFamily::GenericSansSerif(),
+                       15.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat sf(Gdiplus::StringFormat::GenericTypographic());
+    sf.SetFormatFlags(sf.GetFormatFlags() | Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+    sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+
+    constexpr float kPadX = 18.0f;
+    constexpr float kPadY = 14.0f;
+    constexpr float kMaxTextW = 620.0f;
+    constexpr float kMaxTextH = 720.0f;
+
+    Gdiplus::RectF layout(0, 0, kMaxTextW, kMaxTextH);
+    Gdiplus::RectF bounds;
+    pg.MeasureString(text.c_str(), -1, &font, layout, &sf, &bounds);
+
+    int imgW = (std::max)(120, static_cast<int>(std::ceil(bounds.Width + kPadX * 2.0f)));
+    int imgH = (std::max)(48, static_cast<int>(std::ceil((std::min)(bounds.Height, kMaxTextH) + kPadY * 2.0f)));
+
+    auto bmp = std::make_unique<Gdiplus::Bitmap>(imgW, imgH, PixelFormat32bppARGB);
+    if (!bmp || bmp->GetLastStatus() != Gdiplus::Ok) return nullptr;
+
+    Gdiplus::Graphics g(bmp.get());
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+    Gdiplus::SolidBrush bg(Gdiplus::Color(255, 255, 255, 255));
+    g.FillRectangle(&bg, 0, 0, imgW, imgH);
+
+    Gdiplus::SolidBrush fg(Gdiplus::Color(255, 15, 23, 42));
+    Gdiplus::RectF drawRc(kPadX, kPadY, imgW - kPadX * 2.0f, imgH - kPadY * 2.0f);
+    g.DrawString(text.c_str(), -1, &font, drawRc, &sf, &fg);
+    return bmp;
+}
+
+inline std::unique_ptr<Gdiplus::Bitmap> CreateBitmapFromClipboard(HWND owner) {
+    if (!OpenClipboard(owner)) return nullptr;
+
+    std::unique_ptr<Gdiplus::Bitmap> result;
+
+    // 1. 优先读取 CF_DIB 位图
+    if (HANDLE hDib = GetClipboardData(CF_DIB)) {
+        auto* pInfo = static_cast<BITMAPINFO*>(GlobalLock(hDib));
+        if (pInfo && pInfo->bmiHeader.biSize >= sizeof(BITMAPINFOHEADER)) {
+            const auto& hdr = pInfo->bmiHeader;
+            size_t paletteBytes = 0;
+            if (hdr.biBitCount <= 8) {
+                DWORD colors = (hdr.biClrUsed > 0) ? hdr.biClrUsed : (1u << hdr.biBitCount);
+                paletteBytes = static_cast<size_t>(colors) * sizeof(RGBQUAD);
+            } else if (hdr.biCompression == BI_BITFIELDS && hdr.biSize == sizeof(BITMAPINFOHEADER)) {
+                paletteBytes = 3 * sizeof(DWORD);
+            }
+            const void* pBits = reinterpret_cast<const uint8_t*>(pInfo) + hdr.biSize + paletteBytes;
+            std::unique_ptr<Gdiplus::Bitmap> tmp(Gdiplus::Bitmap::FromBITMAPINFO(pInfo, const_cast<void*>(pBits)));
+            result = CloneBitmap32bpp(tmp.get());
+            GlobalUnlock(hDib);
+        }
+    }
+
+    // 2. 回退读取 CF_BITMAP
+    if (!result) {
+        if (auto hBmp = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP))) {
+            std::unique_ptr<Gdiplus::Bitmap> tmp(Gdiplus::Bitmap::FromHBITMAP(hBmp, nullptr));
+            result = CloneBitmap32bpp(tmp.get());
+        }
+    }
+
+    // 3. 读取 CF_HDROP（复制的图片文件）
+    if (!result) {
+        if (HANDLE hDrop = GetClipboardData(CF_HDROP)) {
+            wchar_t filePath[MAX_PATH] = {};
+            if (DragQueryFileW(static_cast<HDROP>(hDrop), 0, filePath, MAX_PATH) > 0) {
+                std::unique_ptr<Gdiplus::Bitmap> tmp(Gdiplus::Bitmap::FromFile(filePath, FALSE));
+                result = CloneBitmap32bpp(tmp.get());
+            }
+        }
+    }
+
+    // 4. 读取 CF_UNICODETEXT（将文字渲染为卡片贴图）
+    std::wstring clipText;
+    if (!result) {
+        if (HANDLE hText = GetClipboardData(CF_UNICODETEXT)) {
+            if (const auto* pText = static_cast<const wchar_t*>(GlobalLock(hText))) {
+                clipText = pText;
+                GlobalUnlock(hText);
+            }
+        }
+    }
+
+    CloseClipboard();
+
+    if (!result && !clipText.empty()) {
+        result = RenderTextCardBitmap(clipText);
+    }
+    return result;
+}
+
 inline bool SaveGdipBitmapWithDialog(HWND owner, Gdiplus::Bitmap* bmp) {
     if (!bmp) return false;
 
