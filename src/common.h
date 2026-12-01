@@ -27,7 +27,7 @@
 
 namespace snap {
 
-static constexpr const wchar_t* kAppVersion = L"1.1.2";
+static constexpr const wchar_t* kAppVersion = L"1.2.0";
 static constexpr const wchar_t* kRepoUrl    = L"https://github.com/AnxiangLemon/SnapTool";
 
 // 从嵌入的多尺寸 .ico 资源加载匹配当前系统 DPI 的应用图标（共享句柄，无需手动 DestroyIcon）

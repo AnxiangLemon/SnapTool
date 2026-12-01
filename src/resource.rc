@@ -6,8 +6,8 @@
 IDI_APP_ICON ICON "../assets/SnapTool.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,1,2,0
- PRODUCTVERSION 1,1,2,0
+ FILEVERSION 1,2,0,0
+ PRODUCTVERSION 1,2,0,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -24,12 +24,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "AnxiangLemon"
             VALUE "FileDescription", "SnapTool 桌面截图工具"
-            VALUE "FileVersion", "1.1.2.0"
+            VALUE "FileVersion", "1.2.0.0"
             VALUE "InternalName", "SnapTool"
             VALUE "LegalCopyright", "Copyright (C) AnxiangLemon"
             VALUE "OriginalFilename", "SnapTool.exe"
             VALUE "ProductName", "SnapTool"
-            VALUE "ProductVersion", "1.1.2"
+            VALUE "ProductVersion", "1.2.0"
         END
     END
     BLOCK "VarFileInfo"

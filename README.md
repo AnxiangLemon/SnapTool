@@ -1,79 +1,87 @@
 # SnapTool
 
+**English** | [简体中文](README_CN.md)
+
 [![Build](https://github.com/AnxiangLemon/SnapTool/actions/workflows/build.yml/badge.svg)](https://github.com/AnxiangLemon/SnapTool/actions/workflows/build.yml)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-一个使用纯 C++17 + Windows 原生 API（Win32 / GDI+ / DWM）编写的极简桌面截图小工具。  
-编译产物为**单个可执行文件（约 288 KB），零任何第三方 DLL 依赖**，开箱即用。
+A minimalist, ultra-lightweight desktop screenshot tool written in pure C++17 and native Windows APIs (Win32 / GDI+ / DWM).  
+Compiles into a **single standalone executable (~365 KB) with zero third-party DLL dependencies** — ready to run out of the box.
 
-## 功能特性
+## Features
 
-- **精准框选与窗口探测**：悬停自动识别可见窗口（基于 DWM），单击选中窗口、拖拽自由框选，支持 8 手柄与方向键微调，原生适配多显示器与高分屏（Per-Monitor DPI V2）。
-- **滚动长截图（长图拼接）**：选区后点击长截图按钮或按 `L` 进入长图模式，**纯 C++ 零依赖拼接引擎**，支持**手动滚轮**与**一键自动滚动**（到达底部自动停止）、自动识别并剔除网页吸顶/吸底固定栏、侧边实时预览拼接进度，完成后可直接复制、保存或贴图。
-- **像素放大镜与取色器**：实时显示 11×11 像素放大格、坐标与 `#RRGGBB` 色值，悬停态按 `C` 键一键复制色值。
-- **常用标注工具**：矩形、椭圆、箭头、画笔、半透明荧光笔、真实像素化马赛克、自动递增序号、中文文字输入（支持系统 IME 与多行换行），提供 3 档粗细/字号、8 种配色与撤销/重做。
-- **桌面贴图（钉图）**：按 `T` 将截图（含标注或长图）置顶贴在桌面上，超长图片自动适配屏幕初始缩放，支持多张贴图、拖拽移动、滚轮缩放（15%～500%）、`Ctrl + 滚轮` 调透明度、双击复制、中键/`Esc` 关闭。
-- **系统托盘常驻**：点击托盘图标弹出菜单（不会误触截图），支持切换全局热键、延时 3s/5s 截图、一键关闭全部贴图及开机自动启动。
+- **Smart Window Detection & Precision Selection**: Automatically highlights visible windows via DWM on hover; click to select a window or drag to capture any region (hold `Shift` for a 1:1 square). Supports 8 resize handles, arrow-key nudging, multi-monitor setups, and Per-Monitor DPI V2 scaling.
+- **Scrolling Long Screenshot**: Press `L` or click the scroll-capture button after selecting a region. Powered by a **pure C++ zero-dependency stitching engine** supporting both manual mouse-wheel scrolling and one-click auto-scroll (auto-stops at the bottom), automatic sticky header/footer removal, and live side preview.
+- **Native Offline OCR (Windows 10/11)**: Press `O` or click the OCR button (also available in pin window right-click menu) to recognize text offline using Windows built-in `Windows.Media.Ocr` and copy directly to clipboard. Dynamically loaded via `combase.dll` so older systems (Windows 7 / Windows Server) degrade silently without missing-DLL errors.
+- **Paste as Image or PNG File**: Copying a screenshot writes both `CF_DIB` bitmap data and `CF_HDROP` file paths (auto-managed in `%TEMP%\SnapTool\`, rolling last 10 files) — paste directly as an image in chat/documents, or right-click **Paste** as a `.png` file on the Desktop / File Explorer.
+- **Annotation Tools**: Rectangle, Ellipse, Arrow (hold `Shift` to constrain squares, circles, and 0°/45°/90° arrows), Freehand Pen, Translucent Highlighter, True Pixel Mosaic, Auto-incrementing Step Numbers, and Multiline Text (full IME support), with 3 stroke/font sizes, 8 color presets, and Undo/Redo.
+- **Pixel Magnifier & Color Picker**: Live 11×11 zoomed pixel grid with coordinates and color value; press `Shift` to toggle between `#RRGGBB` and `rgb(r, g, b)` and press `C` to copy.
+- **Desktop Pinning & Click-Through**: Press `T` to pin captures (including annotations or long screenshots) as always-on-top floating windows, or pin images/text directly from the clipboard via the tray menu. Supports zooming (`15%–500%`), opacity (`Ctrl + Wheel`), OCR, quick save, and **click-through mode** (restorable from the tray menu).
+- **Custom Global Hotkeys & Quick Save**: Built-in presets (`Ctrl+Alt+A`, `Alt+A`, `F1`, `Ctrl+Shift+A`, `PrintScreen`) plus a **Custom Hotkey Recorder** (supports non-`Alt` combos like `Ctrl+1` for capturing context menus). Remembers the last save folder and supports dialog-free quick save (`Ctrl+Shift+S`).
 
-## 快捷键一览
+## Shortcuts
 
-| 场景 | 快捷键 | 说明 |
+| Context | Shortcut | Action |
 | --- | --- | --- |
-| 全局 | `Ctrl + Alt + A` | 开始截图（可在托盘菜单切换 `Alt+A` / `F1` / `Ctrl+Shift+A` / `PrintScreen`） |
-| 悬停选窗 | `C` | 复制光标处像素 `#RRGGBB` 色值 |
-| 编辑选区 | `Enter` / 双击选区 / `Ctrl + C` | 完成截图并复制到剪贴板 |
-| 编辑选区 | `L` | 进入滚动长截图模式 |
-| 编辑选区 | `T` | 贴图到桌面（置顶悬浮窗） |
-| 编辑选区 | `Ctrl + S` | 另存为 PNG / JPG / BMP |
-| 编辑选区 | `Ctrl + Z` / `Ctrl + Y` | 撤销 / 重做标注 |
-| 编辑选区 | 方向键 / `Shift + 方向键` | 1px / 10px 微调选区位置 |
-| 编辑选区 | 右键 / `Esc` | 右键取消当前选区重选；未选区时右键或 `Esc` 退出 |
-| 长截图模式 | 鼠标滚轮 / 点击「自动滚动」 | 手动向下滚动实时拼接，或开启自动滚动（到底自动停止） |
-| 长截图模式 | `Esc` | 随时取消退出长截图 |
-| 文字输入 | `Ctrl + Enter` | 确认提交文字 |
-| 桌面贴图 | 滚轮 / `Ctrl + 滚轮` | 缩放大小 / 调节透明度 |
-| 桌面贴图 | 双击 / 中键 / `Esc` | 复制图片 / 关闭当前贴图 |
+| Global | `Ctrl + Alt + A` (customizable) | Start capture (configure presets or record custom hotkey in tray menu) |
+| Hovering | `C` / `Shift` | Copy pixel color / Toggle `HEX` & `RGB` format |
+| Selecting | Hold `Shift` + Drag | Constrain selection to 1:1 square |
+| Editing | `Enter` / Double-click / `Ctrl + C` | Finish and copy (supports pasting as image or `.png` file) |
+| Editing | `L` | Enter scrolling long screenshot mode |
+| Editing | `O` | Recognize text via native offline OCR (Win10/11) |
+| Editing | `T` | Pin selection to desktop |
+| Editing | `Ctrl + S` / `Ctrl + Shift + S` | Save As (remembers last folder) / Quick Save to last folder |
+| Editing | `Ctrl + Z` / `Ctrl + Y` | Undo / Redo annotation |
+| Editing | Hold `Shift` while drawing | Lock square / circle / 45°-snapped arrow |
+| Editing | Arrow keys / `Shift + Arrow` | Nudge selection by 1px / 10px |
+| Editing | Right-click / `Esc` | Right-click resets selection; right-click (no selection) or `Esc` exits |
+| Text Input | `Ctrl + Enter` | Commit text annotation |
+| Pin Window | `Wheel` / `Ctrl + Wheel` | Zoom (`15%–500%`) / Adjust opacity |
+| Pin Window | `Ctrl + S` / `Ctrl + Shift + S` | Save As / Quick Save |
+| Pin Window | Double-click / Middle-click / `Esc` | Copy image / Close pin window |
 
-## 从源码编译
+## Build from Source
 
-### 方式一：MinGW-w64（推荐，生成约 288 KB 单文件）
+### Option 1: MinGW-w64 (Recommended, single ~365 KB `.exe`)
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -RunSelfTest
 ```
 
-### 方式二：CMake（兼容 MinGW / MSVC）
+### Option 2: CMake (MinGW / MSVC)
 
 ```powershell
 cmake -B build
 cmake --build build --config Release
 ```
 
-> 也可前往 [Releases](https://github.com/AnxiangLemon/SnapTool/releases) 或 [Actions](https://github.com/AnxiangLemon/SnapTool/actions) 页面获取自动构建的 `SnapTool.exe`。
+> Prebuilt binaries are also available on [Releases](https://github.com/AnxiangLemon/SnapTool/releases) and [Actions](https://github.com/AnxiangLemon/SnapTool/actions).
 
-## 目录结构
+## Project Structure
 
 ```text
 ├── src/
-│   ├── common.h          # 虚拟桌面截屏、DWM 窗口枚举、剪贴板与图片保存
-│   ├── renderer.h        # GDI+ 标注渲染、像素马赛克、放大镜与矢量图标
-│   ├── pin_window.h      # 桌面置顶贴图悬浮窗（支持超长图自适应缩放）
-│   ├── scroll_capture.h  # 纯 C++ 垂直长图拼接引擎、外侧边框、控制条与实时预览
-│   ├── capture_overlay.h # 全屏双缓冲截图遮罩与交互状态机
-│   └── main.cpp          # 程序入口、托盘菜单、全局热键、配置与自测
+│   ├── common.h          # Virtual screen capture, DWM window enumeration, clipboard & file saving
+│   ├── ocr.h             # Dynamically loaded Windows 10/11 native offline OCR (Win7/Server safe)
+│   ├── renderer.h        # GDI+ annotation rendering, pixel mosaic, magnifier & vector toolbar icons
+│   ├── pin_window.h      # Always-on-top pin window (zoom, opacity, click-through, OCR)
+│   ├── scroll_capture.h  # Pure C++ vertical long-screenshot stitching engine & live preview
+│   ├── capture_overlay.h # Full-screen double-buffered capture overlay & interaction state machine
+│   └── main.cpp          # Entry point, tray menu, custom hotkey recorder, config & self-test
 ├── .github/workflows/
-│   └── build.yml         # GitHub Actions 自动编译与 Release 发布
-├── build.ps1             # PowerShell 一键编译脚本
-├── CMakeLists.txt        # CMake 构建配置
-├── LICENSE               # MIT 开源协议
-└── README.md
+│   └── build.yml         # GitHub Actions CI & automated Release publishing
+├── build.ps1             # One-click PowerShell build script
+├── CMakeLists.txt        # CMake build configuration
+├── LICENSE               # MIT License
+├── README.md             # English documentation
+└── README_CN.md          # Simplified Chinese documentation
 ```
 
-## 开源协议
+## License
 
-本项目基于 [MIT License](LICENSE) 开源。
+This project is licensed under the [MIT License](LICENSE).
 
-## 作者
+## Author
 
 **AnxiangLemon**
