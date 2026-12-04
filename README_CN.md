@@ -2,12 +2,31 @@
 
 [English](README.md) | **简体中文**
 
+[![Release](https://img.shields.io/github/v/release/AnxiangLemon/SnapTool?color=0078D4)](https://github.com/AnxiangLemon/SnapTool/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/AnxiangLemon/SnapTool/total?color=brightgreen)](https://github.com/AnxiangLemon/SnapTool/releases)
 [![Build](https://github.com/AnxiangLemon/SnapTool/actions/workflows/build.yml/badge.svg)](https://github.com/AnxiangLemon/SnapTool/actions/workflows/build.yml)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-一个使用纯 C++17 + Windows 原生 API（Win32 / GDI+ / DWM）编写的极简桌面截图小工具。  
-编译产物为**单个可执行文件（约 365 KB），零任何第三方 DLL 依赖**，开箱即用。
+**开源、约 365 KB 单文件、零第三方 DLL 依赖**的 Windows 原生截图工具，基于纯 C++17 与 Windows 原生 API（Win32 / GDI+ / DWM）编写。  
+集智能窗口框选、滚动长截图、原生离线 OCR、常用标注与桌面贴图于一体，绿色免安装，下载即用。
+
+## 快速下载
+
+- **直接下载**：[SnapTool.exe（最新版）](https://github.com/AnxiangLemon/SnapTool/releases/latest/download/SnapTool.exe)
+- **历史版本与更新日志**：[GitHub Releases](https://github.com/AnxiangLemon/SnapTool/releases)
+
+> 单个绿色可执行文件（约 365 KB），无需安装。推荐在 Windows 10 / 11 x64 上使用（兼容 Windows 7 / Server，不支持系统将自动静默隐藏 OCR 入口）。
+
+## 效果演示
+
+| 智能框选与标注 | 滚动长截图 |
+| :---: | :---: |
+| ![框选与标注](assets/demo-capture.gif) | ![滚动长截图](assets/demo-scroll.gif) |
+
+| 原生离线 OCR | 桌面贴图与鼠标穿透 |
+| :---: | :---: |
+| ![离线 OCR](assets/demo-ocr.gif) | ![桌面贴图](assets/demo-pin.gif) |
 
 ## 功能特性
 

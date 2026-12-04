@@ -41,3 +41,8 @@ x86/
 CMakeUserPresets.json
 .DS_Store
 Thumbs.db
+
+# 本地演示录屏脚本与根目录临时文件
+scripts/
+/*.png
+*.7z

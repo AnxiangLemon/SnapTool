@@ -2,12 +2,31 @@
 
 **English** | [简体中文](README_CN.md)
 
+[![Release](https://img.shields.io/github/v/release/AnxiangLemon/SnapTool?color=0078D4)](https://github.com/AnxiangLemon/SnapTool/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/AnxiangLemon/SnapTool/total?color=brightgreen)](https://github.com/AnxiangLemon/SnapTool/releases)
 [![Build](https://github.com/AnxiangLemon/SnapTool/actions/workflows/build.yml/badge.svg)](https://github.com/AnxiangLemon/SnapTool/actions/workflows/build.yml)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-A minimalist, ultra-lightweight desktop screenshot tool written in pure C++17 and native Windows APIs (Win32 / GDI+ / DWM).  
-Compiles into a **single standalone executable (~365 KB) with zero third-party DLL dependencies** — ready to run out of the box.
+An **open-source, ~365 KB single-file** Windows screenshot tool written in pure C++17 and native Windows APIs (Win32 / GDI+ / DWM), with **zero third-party DLL dependencies**.  
+Smart window capture, scrolling long screenshots, native offline OCR, rich annotations, and desktop pinning — all in one portable executable ready to run out of the box.
+
+## Download
+
+- **Direct Download**: [SnapTool.exe (Latest Release)](https://github.com/AnxiangLemon/SnapTool/releases/latest/download/SnapTool.exe)
+- **All Releases & Changelogs**: [GitHub Releases](https://github.com/AnxiangLemon/SnapTool/releases)
+
+> Single portable `.exe` (~365 KB), no installation required. Recommended on Windows 10 / 11 x64 (compatible with Windows 7 / Server with native OCR silently disabled).
+
+## Demo
+
+| Smart Capture & Annotations | Scrolling Long Screenshot |
+| :---: | :---: |
+| ![Capture & Annotations](assets/demo-capture.gif) | ![Scrolling Long Screenshot](assets/demo-scroll.gif) |
+
+| Native Offline OCR | Desktop Pinning & Click-Through |
+| :---: | :---: |
+| ![Offline OCR](assets/demo-ocr.gif) | ![Desktop Pinning](assets/demo-pin.gif) |
 
 ## Features
 
