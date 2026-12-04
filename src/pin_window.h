@@ -125,6 +125,10 @@ private:
     ~PinWindow() {
         auto it = std::find(s_instances.begin(), s_instances.end(), this);
         if (it != s_instances.end()) s_instances.erase(it);
+        if (s_instances.empty()) {
+            std::vector<PinWindow*>().swap(s_instances);
+            RequestIdleMemoryTrim();
+        }
     }
 
     void ApplyScaleAroundCursor(float newScale, POINT screenPt) {

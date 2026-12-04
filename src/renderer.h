@@ -9,6 +9,7 @@ namespace snap {
 // ============================================================
 inline void DrawMosaicBlock(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
                             int bx, int by, int blockSize, int ox, int oy) {
+    if (!screen.HasPixels()) return;
     int x0 = bx * blockSize;
     int y0 = by * blockSize;
     int x1 = (std::min)(x0 + blockSize, screen.vw);
@@ -17,7 +18,7 @@ inline void DrawMosaicBlock(Gdiplus::Graphics& g, const ScreenCaptureData& scree
 
     uint64_t sumR = 0, sumG = 0, sumB = 0, cnt = 0;
     for (int y = y0; y < y1; ++y) {
-        const uint32_t* row = &screen.pixels[static_cast<size_t>(y) * screen.vw];
+        const uint32_t* row = screen.pixels + static_cast<size_t>(y) * screen.vw;
         for (int x = x0; x < x1; ++x) {
             uint32_t px = row[x];
             sumB += (px & 0xFF);
@@ -206,7 +207,7 @@ inline std::unique_ptr<Gdiplus::Bitmap> RenderFinalBitmap(
     const std::vector<Annotation>& annotations) {
     int w = RectWidth(selRect);
     int h = RectHeight(selRect);
-    if (w <= 0 || h <= 0) return nullptr;
+    if (w <= 0 || h <= 0 || !screen.HasPixels()) return nullptr;
 
     auto bmp = std::make_unique<Gdiplus::Bitmap>(w, h, PixelFormat32bppARGB);
     if (bmp->GetLastStatus() != Gdiplus::Ok) return nullptr;
@@ -219,7 +220,7 @@ inline std::unique_ptr<Gdiplus::Bitmap> RenderFinalBitmap(
         for (int y = 0; y < h; ++y) {
             int sy = (std::max)(0, (std::min)(static_cast<int>(selRect.top) + y, screen.vh - 1));
             auto* dstRow = reinterpret_cast<uint32_t*>(dstBase + static_cast<size_t>(y) * bd.Stride);
-            const uint32_t* srcRow = &screen.pixels[static_cast<size_t>(sy) * screen.vw];
+            const uint32_t* srcRow = screen.pixels + static_cast<size_t>(sy) * screen.vw;
             for (int x = 0; x < w; ++x) {
                 int sx = (std::max)(0, (std::min)(static_cast<int>(selRect.left) + x, screen.vw - 1));
                 dstRow[x] = srcRow[sx] | 0xFF000000u;

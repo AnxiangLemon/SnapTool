@@ -35,6 +35,10 @@ public:
             return true;
         }
 
+        if (!EnsureGdiplusStarted()) {
+            return false;
+        }
+
         if (!CaptureVirtualScreen(m_screen, nullptr)) {
             return false;
         }
@@ -84,6 +88,8 @@ public:
     }
 
     void Close() {
+        bool hadResources = (m_hwnd != nullptr || m_backDC != nullptr || m_srcDC != nullptr ||
+                             m_screen.hBitmap != nullptr || !m_annotations.empty() || !m_redoStack.empty());
         if (GetCapture() == m_hwnd) ReleaseCapture();
         CancelTextEdit();
         if (m_hwnd && IsWindow(m_hwnd)) {
@@ -93,6 +99,16 @@ public:
         }
         FreeBackBuffer();
         m_screen.Reset();
+        std::vector<Annotation>().swap(m_annotations);
+        std::vector<Annotation>().swap(m_redoStack);
+        m_currentDraw = {};
+        std::vector<ToolbarBtn>().swap(m_toolbarBtns);
+        std::vector<RECT>().swap(m_sizeRects);
+        std::vector<RECT>().swap(m_colorRects);
+        std::wstring().swap(m_toastText);
+        if (hadResources) {
+            RequestIdleMemoryTrim();
+        }
     }
 
 private:

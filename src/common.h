@@ -27,7 +27,7 @@
 
 namespace snap {
 
-static constexpr const wchar_t* kAppVersion = L"1.2.0";
+static constexpr const wchar_t* kAppVersion = L"1.2.1";
 static constexpr const wchar_t* kRepoUrl    = L"https://github.com/AnxiangLemon/SnapTool";
 
 // 从嵌入的多尺寸 .ico 资源加载匹配当前系统 DPI 的应用图标（共享句柄，无需手动 DestroyIcon）
@@ -98,23 +98,29 @@ struct ScreenCaptureData {
     int vw = 0;               // 虚拟桌面宽
     int vh = 0;               // 虚拟桌面高
     HBITMAP hBitmap = nullptr;
-    std::vector<uint32_t> pixels; // 自顶向下 BGRA (0xAARRGGBB)
+    const uint32_t* pixels = nullptr; // 直接指向 hBitmap 内部自顶向下 BGRA DIBSection 缓冲（零拷贝）
     std::vector<RECT> windowRects; // 转换到虚拟桌面本地坐标 (0..vw, 0..vh)
+
+    ScreenCaptureData() = default;
+    ScreenCaptureData(const ScreenCaptureData&) = delete;
+    ScreenCaptureData& operator=(const ScreenCaptureData&) = delete;
+
+    bool HasPixels() const { return pixels != nullptr && vw > 0 && vh > 0; }
 
     void Reset() {
         if (hBitmap) {
             DeleteObject(hBitmap);
             hBitmap = nullptr;
         }
-        pixels.clear();
-        windowRects.clear();
+        pixels = nullptr;
+        std::vector<RECT>().swap(windowRects);
         vx = vy = vw = vh = 0;
     }
 
     ~ScreenCaptureData() { Reset(); }
 
     uint32_t GetPixelSafe(int x, int y) const {
-        if (pixels.empty() || vw <= 0 || vh <= 0) return 0xFF000000u;
+        if (!HasPixels()) return 0xFF000000u;
         x = (std::max)(0, (std::min)(x, vw - 1));
         y = (std::max)(0, (std::min)(y, vh - 1));
         return pixels[static_cast<size_t>(y) * vw + x];
@@ -244,16 +250,15 @@ inline bool CaptureVirtualScreen(ScreenCaptureData& out, HWND excludeHwnd = null
     GdiFlush();
     SelectObject(hMemDC, oldObj);
 
-    // 缓存一份像素并确保 Alpha 全部为 0xFF
+    // 直接确保 DIBSection 像素 Alpha 全部为 0xFF，零拷贝复用 pBits
     size_t count = static_cast<size_t>(out.vw) * out.vh;
-    out.pixels.resize(count);
     auto* raw = static_cast<uint32_t*>(pBits);
     for (size_t i = 0; i < count; ++i) {
         raw[i] |= 0xFF000000u;
-        out.pixels[i] = raw[i];
     }
 
     out.hBitmap = hDib;
+    out.pixels = raw;
     DeleteDC(hMemDC);
     ReleaseDC(nullptr, hScreenDC);
     return true;
@@ -367,8 +372,16 @@ inline HGLOBAL CreateDropFilesHandle(const std::wstring& filePath) {
     return hDrop;
 }
 
+inline bool OpenClipboardWithRetry(HWND owner, int maxAttempts = 6, DWORD delayMs = 15) {
+    for (int i = 0; i < maxAttempts; ++i) {
+        if (OpenClipboard(owner)) return true;
+        if (i + 1 < maxAttempts) Sleep(delayMs);
+    }
+    return false;
+}
+
 inline bool CopyTextToClipboard(HWND owner, const std::wstring& text) {
-    if (!OpenClipboard(owner)) return false;
+    if (!OpenClipboardWithRetry(owner)) return false;
     EmptyClipboard();
     size_t bytes = (text.size() + 1) * sizeof(wchar_t);
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
@@ -458,7 +471,7 @@ inline bool CopyGdipBitmapToClipboard(HWND owner, Gdiplus::Bitmap* bmp) {
         }
     }
 
-    if (!OpenClipboard(owner)) {
+    if (!OpenClipboardWithRetry(owner)) {
         GlobalFree(hMem);
         if (hDrop) GlobalFree(hDrop);
         if (hDropEffect) GlobalFree(hDropEffect);
@@ -554,7 +567,7 @@ inline std::unique_ptr<Gdiplus::Bitmap> RenderTextCardBitmap(const std::wstring&
 }
 
 inline std::unique_ptr<Gdiplus::Bitmap> CreateBitmapFromClipboard(HWND owner) {
-    if (!OpenClipboard(owner)) return nullptr;
+    if (!OpenClipboardWithRetry(owner)) return nullptr;
 
     std::unique_ptr<Gdiplus::Bitmap> result;
 
@@ -615,12 +628,66 @@ inline std::unique_ptr<Gdiplus::Bitmap> CreateBitmapFromClipboard(HWND owner) {
     return result;
 }
 
+// ============================================================
+// GDI+ 按需初始化与空闲内存/工作集清理
+// ============================================================
+inline ULONG_PTR g_gdipToken = 0;
+inline bool g_gdipStarted = false;
+
+inline bool EnsureGdiplusStarted() {
+    if (g_gdipStarted) return true;
+    Gdiplus::GdiplusStartupInput gdipInput;
+    if (Gdiplus::GdiplusStartup(&g_gdipToken, &gdipInput, nullptr) == Gdiplus::Ok) {
+        g_gdipStarted = true;
+        return true;
+    }
+    return false;
+}
+
+inline void ShutdownGdiplus() {
+    if (g_gdipStarted) {
+        Gdiplus::GdiplusShutdown(g_gdipToken);
+        g_gdipToken = 0;
+        g_gdipStarted = false;
+    }
+}
+
 using NotifyCallback = void(*)(const wchar_t* msg);
 inline NotifyCallback g_notifyCallback = nullptr;
 
 inline void NotifyUser(const std::wstring& msg) {
     if (g_notifyCallback && !msg.empty()) {
         g_notifyCallback(msg.c_str());
+    }
+}
+
+using IdleTrimCallback = void(*)();
+inline IdleTrimCallback g_idleTrimCallback = nullptr;
+
+inline void RequestIdleMemoryTrim() {
+    if (g_idleTrimCallback) {
+        g_idleTrimCallback();
+    }
+}
+
+inline void TrimProcessMemory(bool trimWorkingSet) {
+    DWORD cap = GetProcessHeaps(0, nullptr);
+    if (cap > 0) {
+        std::vector<HANDLE> heaps(cap + 8);
+        DWORD count = GetProcessHeaps(static_cast<DWORD>(heaps.size()), heaps.data());
+        if (count > heaps.size()) {
+            heaps.resize(count);
+            count = GetProcessHeaps(count, heaps.data());
+        }
+        DWORD n = (std::min)(count, static_cast<DWORD>(heaps.size()));
+        for (DWORD i = 0; i < n; ++i) {
+            if (heaps[i]) {
+                HeapCompact(heaps[i], 0);
+            }
+        }
+    }
+    if (trimWorkingSet) {
+        SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
     }
 }
 

@@ -32,15 +32,18 @@ public:
         m_stickyBottom = 0;
         m_stickyInitialized = false;
         m_liveY = 0;
-        m_pixels.clear();
-        m_prevFrame.clear();
-        m_liveFrame.clear();
+        std::vector<uint32_t>().swap(m_pixels);
+        std::vector<uint32_t>().swap(m_prevFrame);
+        std::vector<uint32_t>().swap(m_liveFrame);
     }
 
     int Width() const { return m_width; }
     int Height() const { return m_height; }
     int FrameCount() const { return m_frameCount; }
     bool Empty() const { return m_pixels.empty() || m_width <= 0 || m_height <= 0; }
+    size_t CapacityBytes() const {
+        return (m_pixels.capacity() + m_prevFrame.capacity() + m_liveFrame.capacity()) * sizeof(uint32_t);
+    }
     const std::vector<uint32_t>& Pixels() const { return m_pixels; }
 
     StitchResult AppendFrame(const uint32_t* framePixels, int w, int h, int* outDy = nullptr) {
@@ -735,6 +738,7 @@ public:
 
     bool Start(RECT screenRect, float scale) {
         Close();
+        if (!EnsureGdiplusStarted()) return false;
         int w = RectWidth(screenRect);
         int h = RectHeight(screenRect);
         if (w < 32 || h < 32) return false;
@@ -767,6 +771,8 @@ public:
     }
 
     void Close() {
+        bool hadResources = (m_barWnd != nullptr || m_previewWnd != nullptr || m_capDC != nullptr ||
+                             !m_stitcher.Empty() || m_stitcher.CapacityBytes() > 0);
         m_pressedBtn = -1;
         m_hoverBtn = -1;
         m_trackingMouse = false;
@@ -791,7 +797,13 @@ public:
             m_borderWnds[i] = nullptr;
         }
         FreeCaptureBuffer();
+        m_stitcher.Reset(0, 0);
+        std::vector<BarButton>().swap(m_barBtns);
+        std::wstring().swap(m_statusNote);
         m_autoScroll = false;
+        if (hadResources) {
+            RequestIdleMemoryTrim();
+        }
     }
 
 private:

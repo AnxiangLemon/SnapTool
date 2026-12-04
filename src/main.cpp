@@ -23,6 +23,7 @@ enum : UINT {
 enum : UINT_PTR {
     TIMER_DELAY_CAPTURE = 1001,
     TIMER_HOTKEY_RETRY  = 1002,
+    TIMER_IDLE_TRIM     = 1003,
 };
 
 enum : int {
@@ -665,9 +666,11 @@ void ShowCustomHotkeyDialog(HWND owner) {
         g_hotkeyRegistered = (RegisterHotKey(g_hostWnd, HOTKEY_ID, prevActive.modifiers | MOD_NOREPEAT, prevActive.vk) != FALSE);
         UpdateTrayTooltip();
     }
+    snap::RequestIdleMemoryTrim();
 }
 
 void PinFromClipboard(HWND owner) {
+    if (!snap::EnsureGdiplusStarted()) return;
     auto bmp = snap::CreateBitmapFromClipboard(owner);
     if (!bmp) {
         ShowTrayBalloon(kAppTitle, L"剪贴板中没有可贴图的图片或文字。");
@@ -765,6 +768,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
 
         case WM_DO_CAPTURE:
+            KillTimer(hwnd, TIMER_IDLE_TRIM);
             if (g_scrollSession && g_scrollSession->IsActive()) g_scrollSession->Close();
             if (g_overlay) g_overlay->Start();
             return 0;
@@ -772,6 +776,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_TIMER:
             if (wParam == TIMER_DELAY_CAPTURE) {
                 KillTimer(hwnd, TIMER_DELAY_CAPTURE);
+                KillTimer(hwnd, TIMER_IDLE_TRIM);
                 if (g_scrollSession && g_scrollSession->IsActive()) g_scrollSession->Close();
                 if (g_overlay) g_overlay->Start();
             } else if (wParam == TIMER_HOTKEY_RETRY) {
@@ -785,6 +790,12 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     ShowTrayBalloon(kAppTitle, msg.c_str());
                 } else if (--g_hotkeyRetryLeft <= 0) {
                     KillTimer(hwnd, TIMER_HOTKEY_RETRY);
+                }
+            } else if (wParam == TIMER_IDLE_TRIM) {
+                KillTimer(hwnd, TIMER_IDLE_TRIM);
+                if ((!g_overlay || !g_overlay->IsActive()) &&
+                    (!g_scrollSession || !g_scrollSession->IsActive())) {
+                    snap::TrimProcessMemory(snap::PinWindow::GetCount() == 0);
                 }
             }
             return 0;
@@ -842,8 +853,10 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
 
         case WM_DESTROY:
+            snap::g_idleTrimCallback = nullptr;
             KillTimer(hwnd, TIMER_DELAY_CAPTURE);
             KillTimer(hwnd, TIMER_HOTKEY_RETRY);
+            KillTimer(hwnd, TIMER_IDLE_TRIM);
             if (g_hotkeyRegistered) {
                 UnregisterHotKey(hwnd, HOTKEY_ID);
                 g_hotkeyRegistered = false;
@@ -862,9 +875,10 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 // 命令行无交互端到端自测（--selftest）：验证截屏、全部标注渲染、PNG编码与贴图创建
 // ============================================================
 int RunSelfTest(HINSTANCE hInst) {
+    if (!snap::EnsureGdiplusStarted()) return 9;
     snap::ScreenCaptureData screen;
     if (!snap::CaptureVirtualScreen(screen, nullptr)) return 10;
-    if (screen.vw <= 0 || screen.vh <= 0 || screen.pixels.empty()) return 11;
+    if (screen.vw <= 0 || screen.vh <= 0 || !screen.HasPixels()) return 11;
 
     RECT sel = { 0, 0, (std::min)(400, screen.vw), (std::min)(300, screen.vh) };
     std::vector<snap::Annotation> anns;
@@ -1199,6 +1213,25 @@ int RunSelfTest(HINSTANCE hInst) {
         }
     }
 
+    // 回归测试 6：截图缓冲与长图拼接器重置释放容量，以及进程内存整理
+    {
+        screen.Reset();
+        if (screen.hBitmap != nullptr || screen.HasPixels() || screen.windowRects.capacity() != 0) {
+            return 66;
+        }
+
+        snap::ScrollStitcher resetStitcher;
+        std::vector<uint32_t> frame(64 * 64, 0xFF112233u);
+        if (resetStitcher.AppendFrame(frame.data(), 64, 64) != snap::StitchResult::FirstFrame) {
+            return 67;
+        }
+        if (resetStitcher.CapacityBytes() == 0) return 67;
+        resetStitcher.Reset(0, 0);
+        if (resetStitcher.CapacityBytes() != 0) return 67;
+
+        snap::TrimProcessMemory(true);
+    }
+
     return 0;
 }
 
@@ -1217,16 +1250,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
         }
     }
 
-    // 初始化 GDI+
-    ULONG_PTR gdipToken = 0;
-    Gdiplus::GdiplusStartupInput gdipInput;
-    if (Gdiplus::GdiplusStartup(&gdipToken, &gdipInput, nullptr) != Gdiplus::Ok) {
-        return 1;
-    }
-
     if (lpCmdLine && wcsstr(lpCmdLine, L"--selftest")) {
         int rc = RunSelfTest(hInst);
-        Gdiplus::GdiplusShutdown(gdipToken);
+        snap::ShutdownGdiplus();
         return rc;
     }
 
@@ -1240,7 +1266,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
             PostMessageW(existing, g_wakeupMsg, 0, 0);
         }
         if (hMutex) CloseHandle(hMutex);
-        Gdiplus::GdiplusShutdown(gdipToken);
         return 0;
     }
 
@@ -1263,7 +1288,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     g_hostWnd = CreateWindowExW(0, kHostWndClass, kAppTitle, 0, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
     if (!g_hostWnd) {
         if (hMutex) CloseHandle(hMutex);
-        Gdiplus::GdiplusShutdown(gdipToken);
         return 2;
     }
 
@@ -1271,6 +1295,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     g_overlay = std::make_unique<snap::CaptureOverlay>(hInst, g_scrollSession.get());
     snap::g_notifyCallback = [](const wchar_t* msg) {
         if (msg && g_hostWnd) ShowTrayBalloon(kAppTitle, msg);
+    };
+    snap::g_idleTrimCallback = []() {
+        if (g_hostWnd && IsWindow(g_hostWnd)) {
+            SetTimer(g_hostWnd, TIMER_IDLE_TRIM, 1500, nullptr);
+        }
     };
     AddTrayIcon();
 
@@ -1302,6 +1331,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     if (lpCmdLine && wcsstr(lpCmdLine, L"--capture")) {
         PostMessageW(g_hostWnd, WM_DO_CAPTURE, 0, 0);
+    } else {
+        SetTimer(g_hostWnd, TIMER_IDLE_TRIM, 2000, nullptr);
     }
 
     MSG msg;
@@ -1310,9 +1341,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
         DispatchMessageW(&msg);
     }
 
+    snap::g_idleTrimCallback = nullptr;
     g_overlay.reset();
     g_scrollSession.reset();
     if (hMutex) CloseHandle(hMutex);
-    Gdiplus::GdiplusShutdown(gdipToken);
+    snap::ShutdownGdiplus();
     return 0;
 }
