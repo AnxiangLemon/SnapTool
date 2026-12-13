@@ -1,32 +1,28 @@
-## Ultra-Low Idle Memory & Zero-Copy Capture ⚡
+## Scrolling Capture Reliability & Recovery Fix 📜
 
-This maintenance release builds on [v1.2.0](https://github.com/AnxiangLemon/SnapTool/releases/tag/v1.2.0) with a focused memory-footprint overhaul — cutting peak capture allocation, eliminating post-capture/post-scroll heap retention, deferring GDI+ startup, and compacting idle memory to **~0.2 MB Working Set / ~1.9 MB Private Memory** while remaining a **~367 KB single-file native Win32/C++17 executable**.
+This maintenance release builds on [v1.2.1](https://github.com/AnxiangLemon/SnapTool/releases/tag/v1.2.1) to resolve an issue in scrolling capture where longer pages could trigger false **"滚动过快，请慢一点"** ("Scrolling too fast") errors and lose all subsequent content.
 
 ### Highlights
 
-- ⚡ **Zero-Copy Virtual Desktop Capture**: `ScreenCaptureData` now reads directly from the 32bpp `DIBSection` buffer (`pBits`) instead of duplicating the entire virtual desktop into an extra pixel `std::vector`, cutting capture peak memory and copy overhead.
-- 🧹 **Complete Heap Buffer Release After Capture & Scroll Stitch**:
-  - `ScreenCaptureData::Reset()` now releases `windowRects` vector capacity immediately alongside `DeleteObject(hBitmap)`.
-  - `CaptureOverlay::Close()` swaps out annotation vectors, redo stacks, toolbar/color/size layout vectors, and toast strings instead of keeping allocated capacity alive.
-  - `ScrollStitcher::Reset()` and `ScrollCaptureSession::Close()` now reset the stitcher and swap out `m_pixels`, `m_prevFrame`, and `m_liveFrame`, fixing permanent multi-ten-MB retention after scrolling captures.
-  - `PinWindow::~PinWindow()` releases instance tracking capacity when the last pin window closes.
-- 🚀 **Lazy GDI+ Startup**: `GdiplusStartup` is deferred until the first capture, scrolling capture, or clipboard pin instead of initializing eagerly in the background tray process.
-- 🪶 **Debounced Idle Heap Compaction & Working-Set Trimming**: After cold start or 1.5 s after closing overlays/scroll sessions/dialogs/last pin, SnapTool compacts all process heaps (`HeapCompact`) and trims its idle working set (`SetProcessWorkingSetSize(-1, -1)` when no pin windows are open).
-- 📋 **Resilient Clipboard Access & Regression Test**: Added automatic short retry (`OpenClipboardWithRetry`) when external clipboard managers briefly hold the clipboard lock, plus a new `--selftest` regression check verifying full buffer release and idle memory trimming.
+- 🛡️ **Auto-Scroll Stall Protection & Recovery**: When `PerformAutoScrollStep` encounters `MatchFailed`, it no longer keeps sending downward wheel events (`-3 * WHEEL_DELTA`) that push the viewport past the overlap window. It now pauses to wait for smooth scrolling/rendering to settle, attempts small upward recovery steps (`+1 * WHEEL_DELTA`), and automatically pauses with a clear resume prompt if recovery fails.
+- ⚙️ **Adaptive Auto-Scroll Step & Faster Manual Polling**: Auto-scroll wheel step size (`1..3` notches at `240ms`) now adapts to selection height and measured `dy`, while manual scroll polling interval is tightened from `120ms` to `80ms` for higher motion tolerance.
+- 📌 **Dynamic Sticky Header/Footer Fallback**: `ScrollStitcher::MatchFramesWithSticky` adds texture verification for `DetectStickyTop` and falls back to real-time or raw sticky bands when primary `min` clamping fails—fixing misdetections when floating headers/toolbars appear mid-scroll.
+- 🚀 **Long-Canvas Backtracking & Deduplication**: `FindFrameInCanvas` now uses adaptive coarse steps (`4..12` px) on long canvases (`> 2000px`), fixes sparse/white-background false rejections, and deduplicates consecutive identical failed frames (`m_lastFailedFrame`) to prevent blocking the UI timer thread.
+- 🎯 **Improved Coarse/Fine Matching Recall**: Expanded coarse search sampling (`96` cols × up to `72` rows, up to `16` candidates with positive-direction quota), tightened horizontal scrollbar exclusion (`36px`), capped `minOverlap` at `120px`, and refined `beatsZero` for high-correlation (`NCC >= 0.82`) sparse frames.
+- 🧪 **Regression Tests**: Added `--selftest` cases covering mid-scroll dynamic sticky headers, failed-frame deduplication with upward recovery, and multi-screen backtracking on `> 3000px` canvases.
 
 ---
 
-## 更新说明（简体中文）⚡
+## 更新说明（简体中文）📜
 
-本维护版本基于 [v1.2.0](https://github.com/AnxiangLemon/SnapTool/releases/tag/v1.2.0) 推出，重点针对**后台常驻内存与工作集占用**进行深度优化，继续保持 **约 367 KB 纯原生 Win32/C++17 单文件、零第三方 DLL 依赖**，将空闲常驻占用压低至 **约 0.2 MB 工作集 / 约 1.9 MB 私有内存**：
+本维护版本基于 [v1.2.1](https://github.com/AnxiangLemon/SnapTool/releases/tag/v1.2.1) 推出，重点修复**长截图在图片变长后容易误报“滚动过快”并导致后续内容全部丢失**的问题：
 
-- ⚡ **全屏截屏零拷贝复用 DIBSection**：`ScreenCaptureData` 直接复用 32bpp `DIBSection` 底层像素指针（`pBits`），移除整屏像素 `std::vector` 重复拷贝，显著降低截屏瞬间峰值内存。
-- 🧹 **截图 / 长截图 / 贴图结束彻底归还堆内存**：
-  - `ScreenCaptureData::Reset()`、`CaptureOverlay::Close()`、`PinWindow::~PinWindow()` 通过 `swap` 彻底释放窗口列表、标注栈、撤销栈及 UI 布局缓存容量。
-  - 修复 `ScrollCaptureSession::Close()` 未重置拼接器的问题，`ScrollStitcher::Reset()` 改用 `swap` 释放 `m_pixels` / `m_prevFrame` / `m_liveFrame`，彻底解决长截图完成后数十 MB 内存长期驻留的问题。
-- 🚀 **GDI+ 按需延迟初始化**：将 `GdiplusStartup` 从程序启动移至首次截图、长截图或剪贴板贴图时按需启动，托盘静默待机更轻量。
-- 🪶 **空闲自动堆压缩与工作集整理**：在冷启动及每次截图、长截图、快捷键弹窗或最后一个贴图关闭后的 1.5 秒空闲防抖后，自动执行进程堆压缩（`HeapCompact`）；无贴图窗口时自动整理工作集（`SetProcessWorkingSetSize`）。
-- 📋 **剪贴板重试保护与自测回归**：为 `OpenClipboard` 增加短暂重试（避免剪贴板管理器瞬时抢占导致复制/读取失败），并在 `--selftest` 中新增缓存释放与内存整理回归校验。
+- 🛡️ **自动滚动失配保护与自动回退找回**：修复 `PerformAutoScrollStep` 在匹配失败（`MatchFailed`）后仍继续向下发送滚轮导致画面彻底滚飞的缺陷。现在首次失配会暂停滚轮等待平滑滚动/页面渲染稳定，随后尝试 `+1` 格小步上滚找回重叠区；连续失配则自动暂停滚动并提示“滚动过快已暂停，请上滑接续”，避免后续内容丢失。
+- ⚙️ **自适应自动滚动步长与更快手滚采样**：自动滚动支持按选区高度与实际滚动位移 `dy` 自适应调节滚轮格数（`1..3` 格，`240ms` 间隔）；手动滚动轮询间隔由 `120ms` 提升至 `80ms`，大幅提升快速手滚容错率。
+- 📌 **动态吸顶 / 吸底固定栏回退识别**：为顶部固定栏增加纹理校验避免纯白留白误判，并在主匹配失败时自动回退尝试当前帧实时固定栏与历史稳态固定栏，解决网页下拉一段后才出现悬浮吸顶栏导致的卡死失配。
+- 🚀 **长画布回滚性能与失配静止去重**：优化 `FindFrameInCanvas` 在画布超过 `2000px` 后的自适应粗搜步长（`4..12px`），修复白底稀疏页面中位误差阈值误杀找回的问题；新增失配帧去重（`m_lastFailedFrame`），停留在失败画面时不反复扫描全画布阻塞 UI 线程。
+- 🎯 **增强大位移与重复纹理匹配召回**：粗搜采样提升至 96 列 × 最多 72 行、候选点增至最多 16 个并保证正向候选配额，右侧滚动条避让留白扩至 `36px`，优化大窗口 `minOverlap` 上限与高相关性（`NCC >= 0.82`）稀疏帧门限。
+- 🧪 **新增回归自测**：在 `--selftest` 中新增「滚动中途动态出现吸顶栏 + 失配静止去重 + 上滑恢复」以及「`> 3000px` 长画布跨多屏回滚重定位」回归校验。
 
 ### Full Changelog
-**Full Changelog**: https://github.com/AnxiangLemon/SnapTool/compare/v1.2.0...v1.2.1
+**Full Changelog**: https://github.com/AnxiangLemon/SnapTool/compare/v1.2.1...v1.2.2

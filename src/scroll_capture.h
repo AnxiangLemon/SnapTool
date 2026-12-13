@@ -32,17 +32,21 @@ public:
         m_stickyBottom = 0;
         m_stickyInitialized = false;
         m_liveY = 0;
+        m_failStreak = 0;
         std::vector<uint32_t>().swap(m_pixels);
         std::vector<uint32_t>().swap(m_prevFrame);
         std::vector<uint32_t>().swap(m_liveFrame);
+        std::vector<uint32_t>().swap(m_lastFailedFrame);
     }
 
     int Width() const { return m_width; }
     int Height() const { return m_height; }
     int FrameCount() const { return m_frameCount; }
+    int FailStreak() const { return m_failStreak; }
     bool Empty() const { return m_pixels.empty() || m_width <= 0 || m_height <= 0; }
     size_t CapacityBytes() const {
-        return (m_pixels.capacity() + m_prevFrame.capacity() + m_liveFrame.capacity()) * sizeof(uint32_t);
+        return (m_pixels.capacity() + m_prevFrame.capacity() +
+                m_liveFrame.capacity() + m_lastFailedFrame.capacity()) * sizeof(uint32_t);
     }
     const std::vector<uint32_t>& Pixels() const { return m_pixels; }
 
@@ -67,7 +71,7 @@ public:
 
         // 水平有效匹配区间（避开左右边缘与右侧滚动条）
         int x0 = (std::min)(12, w / 12);
-        int x1 = (std::max)(x0 + 1, w - (std::min)(28, w / 8));
+        int x1 = (std::max)(x0 + 1, w - (std::min)(36, w / 8));
         if (x1 - x0 < 16) {
             x0 = 0;
             x1 = w;
@@ -76,25 +80,39 @@ public:
         const size_t cnt = static_cast<size_t>(w) * h;
         const int maxY = m_height - m_frameH;
 
+        auto clearFailState = [&]() {
+            m_failStreak = 0;
+            if (!m_lastFailedFrame.empty()) {
+                std::vector<uint32_t>().swap(m_lastFailedFrame);
+            }
+        };
+
         // 1. 快速检查当前画面是否与最近跟踪帧（或高水位底帧）基本无变化
         if (ComputeFrameDiff(m_liveFrame.data(), framePixels, w, h, x0, x1) < 1.2) {
+            clearFailState();
             return StitchResult::NoChange;
         }
         if (m_liveY != maxY && ComputeFrameDiff(m_prevFrame.data(), framePixels, w, h, x0, x1) < 1.2) {
             m_liveY = maxY;
             m_liveFrame.assign(framePixels, framePixels + cnt);
+            clearFailState();
             return StitchResult::NoChange;
         }
+        // 若正处于失配状态且画面几乎静止未动，避免反复全图搜索阻塞 UI 线程
+        if (m_failStreak > 0 && m_lastFailedFrame.size() == cnt &&
+            ComputeFrameDiff(m_lastFailedFrame.data(), framePixels, w, h, x0, x1) < 1.2) {
+            return StitchResult::MatchFailed;
+        }
 
-        // 2. 优先与高水位底帧（m_prevFrame）做双向垂直匹配
+        // 2. 优先与高水位底帧（m_prevFrame）做双向垂直匹配（支持动态出现的吸顶/吸底栏回退）
         int useTop = 0;
         int useBot = 0;
-        ComputeScrollBand(m_prevFrame.data(), framePixels, w, h, x0, x1, &useTop, &useBot);
-        MatchOutcome mBot = MatchFrames(m_prevFrame.data(), framePixels, w, x0, x1, useTop, h - useBot);
+        MatchOutcome mBot = MatchFramesWithSticky(m_prevFrame.data(), framePixels, w, h, x0, x1, &useTop, &useBot);
 
         if (mBot.status == MatchStatus::SamePos) {
             m_liveY = maxY;
             m_liveFrame.assign(framePixels, framePixels + cnt);
+            clearFailState();
             return StitchResult::NoChange;
         }
 
@@ -112,6 +130,7 @@ public:
             // 在重叠区中部寻找像素差异最小的接缝行，避免将上一帧底部的淡出阴影/分隔线带入长图中间
             int maxAdd = kMaxHeight - m_height;
             if (maxAdd <= 0) {
+                clearFailState();
                 return StitchResult::MaxHeightReached;
             }
 
@@ -158,6 +177,7 @@ public:
             m_liveFrame = m_prevFrame;
             m_liveY = m_height - m_frameH;
             ++m_frameCount;
+            clearFailState();
             if (outDy) *outDy = addRows;
 
             return (m_height >= kMaxHeight) ? StitchResult::MaxHeightReached : StitchResult::Stitched;
@@ -167,6 +187,7 @@ public:
             // 用户向上回滚：仅更新实时跟踪位置，不拼接且不破坏高水位底帧与固定栏状态
             m_liveY = maxY + mBot.dy;
             m_liveFrame.assign(framePixels, framePixels + cnt);
+            clearFailState();
             return StitchResult::ScrolledUp;
         }
 
@@ -174,10 +195,10 @@ public:
         if (m_liveY != maxY) {
             int lTop = 0;
             int lBot = 0;
-            ComputeScrollBand(m_liveFrame.data(), framePixels, w, h, x0, x1, &lTop, &lBot);
-            MatchOutcome mLive = MatchFrames(m_liveFrame.data(), framePixels, w, x0, x1, lTop, h - lBot);
+            MatchOutcome mLive = MatchFramesWithSticky(m_liveFrame.data(), framePixels, w, h, x0, x1, &lTop, &lBot);
             if (mLive.status == MatchStatus::SamePos) {
                 m_liveFrame.assign(framePixels, framePixels + cnt);
+                clearFailState();
                 return StitchResult::NoChange;
             }
             if (mLive.status == MatchStatus::Shifted) {
@@ -185,6 +206,7 @@ public:
                 if (estY <= maxY) {
                     m_liveY = estY;
                     m_liveFrame.assign(framePixels, framePixels + cnt);
+                    clearFailState();
                     return StitchResult::ScrolledUp;
                 }
             }
@@ -196,10 +218,13 @@ public:
             if (FindFrameInCanvas(framePixels, x0, x1, &foundOffset)) {
                 m_liveY = foundOffset;
                 m_liveFrame.assign(framePixels, framePixels + cnt);
+                clearFailState();
                 return StitchResult::ScrolledUp;
             }
         }
 
+        ++m_failStreak;
+        m_lastFailedFrame.assign(framePixels, framePixels + cnt);
         return StitchResult::MatchFailed;
     }
 
@@ -322,7 +347,8 @@ private:
 
     void ComputeScrollBand(const uint32_t* refFrame, const uint32_t* currFrame,
                            int w, int h, int x0, int x1,
-                           int* outTop, int* outBot) const {
+                           int* outTop, int* outBot,
+                           int* outCurTop = nullptr, int* outCurBot = nullptr) const {
         int curTop = DetectStickyTop(refFrame, currFrame, w, h, x0, x1);
         int curBot = DetectStickyBottom(refFrame, currFrame, w, h, x0, x1);
 
@@ -330,6 +356,9 @@ private:
         curTop = (std::min)(curTop, maxSticky);
         curBot = (std::min)(curBot, maxSticky);
 
+        if (curTop > 0 && !HasBandTexture(currFrame, w, 0, curTop, x0, x1)) {
+            curTop = 0;
+        }
         if (curBot > 0 && !HasBandTexture(currFrame, w, h - curBot, h, x0, x1)) {
             curBot = 0;
         }
@@ -345,20 +374,80 @@ private:
             useTop = 0;
             useBot = 0;
         }
+        if ((h - curBot) - curTop < 40) {
+            curTop = 0;
+            curBot = 0;
+        }
         *outTop = useTop;
         *outBot = useBot;
+        if (outCurTop) *outCurTop = curTop;
+        if (outCurBot) *outCurBot = curBot;
+    }
+
+    MatchOutcome MatchFramesWithSticky(const uint32_t* ref, const uint32_t* curr,
+                                       int w, int h, int x0, int x1,
+                                       int* outTop, int* outBot) const {
+        int useTop = 0, useBot = 0;
+        int curTop = 0, curBot = 0;
+        ComputeScrollBand(ref, curr, w, h, x0, x1, &useTop, &useBot, &curTop, &curBot);
+
+        MatchOutcome res = MatchFrames(ref, curr, w, x0, x1, useTop, h - useBot);
+        if (res.status != MatchStatus::NoMatch) {
+            *outTop = useTop;
+            *outBot = useBot;
+            return res;
+        }
+
+        // 回退 A：滚动过程中新出现了悬浮吸顶/吸底栏时，采用当前帧实时检测到的固定栏重匹配
+        if ((curTop != useTop || curBot != useBot) && (h - curBot) - curTop >= 40) {
+            MatchOutcome retryCur = MatchFrames(ref, curr, w, x0, x1, curTop, h - curBot);
+            if (retryCur.status != MatchStatus::NoMatch) {
+                *outTop = curTop;
+                *outBot = curBot;
+                return retryCur;
+            }
+        }
+
+        // 回退 B：固定栏内部数字/角标局部闪烁导致 curTop/curBot 临时归零时，沿用已稳态固定栏重匹配
+        if (m_stickyInitialized &&
+            (m_stickyTop != useTop || m_stickyBottom != useBot) &&
+            (m_stickyTop != curTop || m_stickyBottom != curBot) &&
+            (h - m_stickyBottom) - m_stickyTop >= 40) {
+            MatchOutcome retryHist = MatchFrames(ref, curr, w, x0, x1, m_stickyTop, h - m_stickyBottom);
+            if (retryHist.status != MatchStatus::NoMatch) {
+                *outTop = m_stickyTop;
+                *outBot = m_stickyBottom;
+                return retryHist;
+            }
+        }
+
+        // 回退 C：极端纯色/极简边框吸顶栏未触发纹理阈值，直接使用原始静止带高度兜底
+        int rawTop = (std::min)(DetectStickyTop(ref, curr, w, h, x0, x1), h / 3);
+        int rawBot = (std::min)(DetectStickyBottom(ref, curr, w, h, x0, x1), h / 3);
+        if ((rawTop != curTop || rawBot != curBot) && (h - rawBot) - rawTop >= 40) {
+            MatchOutcome retryRaw = MatchFrames(ref, curr, w, x0, x1, rawTop, h - rawBot);
+            if (retryRaw.status != MatchStatus::NoMatch) {
+                *outTop = rawTop;
+                *outBot = rawBot;
+                return retryRaw;
+            }
+        }
+
+        *outTop = useTop;
+        *outBot = useBot;
+        return res;
     }
 
     static MatchOutcome MatchFrames(const uint32_t* ref, const uint32_t* curr,
                                     int w, int x0, int x1, int yTop, int yBot) {
         MatchOutcome out;
         int scrollH = yBot - yTop;
-        int minOverlap = (std::max)(24, scrollH / 6);
+        int minOverlap = (std::max)(24, (std::min)(scrollH / 6, 120));
         int maxDy = scrollH - minOverlap;
         if (maxDy < 1) return out;
 
-        // 阶段 1：预计算每行 64 点灰度签名，做高速双向粗搜索 (dy in [-maxDy, +maxDy])
-        static constexpr int kSigCols = 64;
+        // 阶段 1：预计算每行 96 点灰度签名，做高速双向粗搜索 (dy in [-maxDy, +maxDy])
+        static constexpr int kSigCols = 96;
         int spanX = x1 - x0;
         int sampleX[kSigCols];
         for (int i = 0; i < kSigCols; ++i) {
@@ -399,7 +488,7 @@ private:
             int margin = (overlap >= 48) ? (std::min)(12, overlap / 6) : 0;
             int rStart = margin;
             int rSpan = overlap - margin * 2;
-            int rowsToCheck = (std::min)(rSpan, 56);
+            int rowsToCheck = (std::min)(rSpan, 72);
             if (rowsToCheck <= 0) return 1e9;
             uint64_t errSum = 0;
             uint64_t cnt = 0;
@@ -433,8 +522,9 @@ private:
             return std::abs(a.dy) < std::abs(b.dy);
         });
 
-        // 选取最多 8 个相距 >= 4px 的粗搜候选点做逐像素 RGB 精匹配
+        // 选取最多 16 个相距 >= 4px 的粗搜候选点做逐像素 RGB 精匹配（并保证正向至少保留 8 个候选）
         std::vector<int> topDys;
+        int posCount = 0;
         for (const auto& c : cands) {
             bool tooClose = false;
             for (int d : topDys) {
@@ -445,7 +535,25 @@ private:
             }
             if (!tooClose) {
                 topDys.push_back(c.dy);
-                if (topDys.size() >= 8) break;
+                if (c.dy > 0) ++posCount;
+                if (topDys.size() >= 16) break;
+            }
+        }
+        if (posCount < 8) {
+            for (const auto& c : cands) {
+                if (c.dy <= 0) continue;
+                bool tooClose = false;
+                for (int d : topDys) {
+                    if (std::abs(d - c.dy) < 4) {
+                        tooClose = true;
+                        break;
+                    }
+                }
+                if (!tooClose) {
+                    topDys.push_back(c.dy);
+                    ++posCount;
+                    if (posCount >= 8 || topDys.size() >= 20) break;
+                }
             }
         }
 
@@ -532,12 +640,13 @@ private:
 
         // 严格防误匹配门限：误差需达标且显著优于 dy==0，并校验局部结构相关性（NCC）
         if (bestScore.err > 18.0) return out;
-        bool beatsZero = (bestScore.err <= score0.err * 0.70) ||
-                         (bestScore.err <= 0.8 && score0.err >= 1.2);
-        if (!beatsZero) return out;
-
-        if (bestScore.stdRef >= 3.0 && bestScore.stdCurr >= 3.0) {
+        bool hasTexture = (bestScore.stdRef >= 3.0 && bestScore.stdCurr >= 3.0);
+        if (hasTexture) {
             if (bestScore.ncc < 0.55) return out;
+            bool beatsZero = (bestScore.err <= score0.err * 0.72) ||
+                             (bestScore.err <= 0.8 && score0.err >= 1.2) ||
+                             (bestScore.ncc >= 0.82 && bestScore.err <= 6.0 && bestScore.err + 0.8 <= score0.err);
+            if (!beatsZero) return out;
         } else {
             if (bestScore.err > 3.0 || bestScore.err > score0.err * 0.50) return out;
         }
@@ -565,14 +674,14 @@ private:
         int rSpan = scrollH - margin * 2;
         if (rSpan < 1) return false;
 
-        static constexpr int kCoarseCols = 32;
+        static constexpr int kCoarseCols = 24;
         int spanX = x1 - x0;
         int sampleX[kCoarseCols];
         for (int i = 0; i < kCoarseCols; ++i) {
             sampleX[i] = x0 + (i * spanX) / kCoarseCols;
         }
 
-        int kCoarseRows = (std::min)(rSpan, 12);
+        int kCoarseRows = (std::min)(rSpan, 10);
         auto evalCoarse = [&](int s) -> double {
             uint64_t errSum = 0;
             uint64_t cnt = 0;
@@ -590,13 +699,16 @@ private:
             return cnt > 0 ? static_cast<double>(errSum) / static_cast<double>(cnt) : 1e9;
         };
 
+        int coarseStep = (maxY <= 2000) ? 4 : (std::min)(12, (std::max)(4, maxY / 500));
         struct Cand { int s; double err; };
         std::vector<Cand> cands;
-        cands.reserve(static_cast<size_t>(maxY / 4 + 2));
-        for (int s = 0; s <= maxY; s += 4) {
+        cands.reserve(static_cast<size_t>(maxY / coarseStep + 3));
+        for (int s = 0; s <= maxY; s += coarseStep) {
             cands.push_back({ s, evalCoarse(s) });
         }
-        if (cands.empty()) return false;
+        if (cands.empty() || cands.back().s != maxY) {
+            cands.push_back({ maxY, evalCoarse(maxY) });
+        }
 
         double medianCoarseErr = 0.0;
         if (cands.size() >= 8) {
@@ -613,18 +725,19 @@ private:
             return a.s < b.s;
         });
 
+        int minDist = (std::max)(8, coarseStep);
         std::vector<int> topOffsets;
         for (const auto& c : cands) {
             bool tooClose = false;
             for (int prevS : topOffsets) {
-                if (std::abs(prevS - c.s) < 8) {
+                if (std::abs(prevS - c.s) < minDist) {
                     tooClose = true;
                     break;
                 }
             }
             if (!tooClose) {
                 topOffsets.push_back(c.s);
-                if (topOffsets.size() >= 4) break;
+                if (topOffsets.size() >= 6) break;
             }
         }
 
@@ -672,8 +785,8 @@ private:
         FineScore bestScore;
         std::vector<uint8_t> visited(static_cast<size_t>(maxY + 1), 0);
         for (int centerS : topOffsets) {
-            int lo = (std::max)(0, centerS - 4);
-            int hi = (std::min)(maxY, centerS + 4);
+            int lo = (std::max)(0, centerS - coarseStep);
+            int hi = (std::min)(maxY, centerS + coarseStep);
             for (int s = lo; s <= hi; ++s) {
                 if (visited[static_cast<size_t>(s)]) continue;
                 visited[static_cast<size_t>(s)] = 1;
@@ -691,8 +804,8 @@ private:
         } else {
             if (bestScore.err > 2.5) return false;
         }
-        if (cands.size() >= 8) {
-            if (evalCoarse(bestS) > medianCoarseErr * 0.60) return false;
+        if (cands.size() >= 8 && medianCoarseErr >= 8.0) {
+            if (evalCoarse(bestS) > medianCoarseErr * 0.72) return false;
         }
 
         if (outOffset) *outOffset = bestS;
@@ -707,9 +820,11 @@ private:
     int m_stickyBottom = 0;
     bool m_stickyInitialized = false;
     int m_liveY = 0;
+    int m_failStreak = 0;
     std::vector<uint32_t> m_pixels;
     std::vector<uint32_t> m_prevFrame;
     std::vector<uint32_t> m_liveFrame;
+    std::vector<uint32_t> m_lastFailedFrame;
 };
 
 // ============================================================
@@ -747,6 +862,9 @@ public:
         m_scale = (scale > 0.5f) ? scale : 1.0f;
         m_autoScroll = false;
         m_noChangeCount = 0;
+        m_autoFailCount = 0;
+        m_autoWheelNotches = (h < 420) ? 1 : 2;
+        m_lastStitchDy = 0;
         m_flashTicks = 0;
         m_hoverBtn = -1;
         m_pressedBtn = -1;
@@ -1039,28 +1157,31 @@ private:
         StitchResult res = m_stitcher.AppendFrame(raw, w, h, &dy);
         if (res == StitchResult::FirstFrame || res == StitchResult::Stitched) {
             m_noChangeCount = 0;
+            m_autoFailCount = 0;
+            m_lastStitchDy = dy;
             if (res == StitchResult::Stitched) {
                 m_flashTicks = 1;
                 SetTimer(m_barWnd, TIMER_FLASH, 200, nullptr);
                 InvalidateBorders();
-                if (!m_autoScroll) {
-                    m_statusNote = L"拼接成功，继续下滑";
-                }
+                m_statusNote = m_autoScroll ? L"自动滚动中..." : L"拼接成功，继续下滑";
             }
             if (m_previewWnd) InvalidateRect(m_previewWnd, nullptr, FALSE);
             if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
         } else if (res == StitchResult::ScrolledUp) {
-            if (!m_autoScroll) {
-                m_statusNote = L"请向下滚动继续拼接";
-            }
+            m_autoFailCount = 0;
+            m_statusNote = m_autoScroll ? L"自动滚动中..." : L"请向下滚动继续拼接";
             if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
         } else if (res == StitchResult::MaxHeightReached) {
             StopAutoScroll();
             m_statusNote = L"已达上限，请保存/复制";
             if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
         } else if (res == StitchResult::MatchFailed) {
-            m_statusNote = L"滚动过快，请慢一点";
-            if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
+            if (!m_autoScroll) {
+                m_statusNote = (m_stitcher.FailStreak() >= 3)
+                    ? L"滚动过快，请向上微调接续"
+                    : L"滚动过快，请慢一点";
+                if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
+            }
         }
         return res;
     }
@@ -1069,10 +1190,13 @@ private:
         if (m_autoScroll) return;
         m_autoScroll = true;
         m_noChangeCount = 0;
+        m_autoFailCount = 0;
+        m_autoWheelNotches = (RectHeight(m_rect) < 420) ? 1 : 2;
+        m_lastStitchDy = 0;
         m_statusNote = L"自动滚动中...";
         LayoutBarButtons();
         if (m_barWnd) {
-            SetTimer(m_barWnd, TIMER_AUTO_SCROLL, 280, nullptr);
+            SetTimer(m_barWnd, TIMER_AUTO_SCROLL, 240, nullptr);
             InvalidateRect(m_barWnd, nullptr, FALSE);
         }
     }
@@ -1087,25 +1211,8 @@ private:
         }
     }
 
-    void PerformAutoScrollStep() {
-        // 先抓取当前画面（承接上一次滚轮后的稳定帧）
-        StitchResult res = CaptureAndStitchOnce();
-        if (res == StitchResult::MaxHeightReached) {
-            return;
-        }
-        if (res == StitchResult::NoChange) {
-            ++m_noChangeCount;
-            if (m_noChangeCount >= 3) {
-                StopAutoScroll();
-                m_statusNote = L"已到底部，请点完成";
-                if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
-                return;
-            }
-        } else if (res == StitchResult::Stitched) {
-            m_noChangeCount = 0;
-        }
-
-        // 将鼠标定位到选区中心附近（若当前鼠标在选区外），发送向下滚轮事件
+    void SendWheelNotches(int notches) {
+        // 将鼠标定位到选区中心附近（若当前鼠标在选区外），发送滚轮事件
         POINT cur = {};
         GetCursorPos(&cur);
         if (!PointInRect(cur, m_rect)) {
@@ -1117,8 +1224,60 @@ private:
         INPUT inp = {};
         inp.type = INPUT_MOUSE;
         inp.mi.dwFlags = MOUSEEVENTF_WHEEL;
-        inp.mi.mouseData = static_cast<DWORD>(-3 * WHEEL_DELTA);
+        inp.mi.mouseData = static_cast<DWORD>(notches * WHEEL_DELTA);
         SendInput(1, &inp, sizeof(INPUT));
+    }
+
+    void PerformAutoScrollStep() {
+        // 先抓取当前画面（承接上一次滚轮后的稳定帧）
+        StitchResult res = CaptureAndStitchOnce();
+        if (res == StitchResult::MaxHeightReached) {
+            return;
+        }
+        if (res == StitchResult::MatchFailed) {
+            ++m_autoFailCount;
+            m_autoWheelNotches = 1;
+            if (m_autoFailCount == 1) {
+                // 第 1 次失配先等待平滑滚动/动态渲染稳定，不继续向下滚
+                m_statusNote = L"等待画面稳定...";
+                if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
+                return;
+            }
+            if (m_autoFailCount <= 3) {
+                // 小步向上回滚尝试找回重叠区
+                m_statusNote = L"尝试自动回退找回...";
+                if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
+                SendWheelNotches(1);
+                return;
+            }
+            StopAutoScroll();
+            m_statusNote = L"滚动过快已暂停，请上滑接续";
+            if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
+            return;
+        }
+
+        m_autoFailCount = 0;
+        if (res == StitchResult::NoChange) {
+            ++m_noChangeCount;
+            if (m_noChangeCount >= 3) {
+                StopAutoScroll();
+                m_statusNote = L"已到底部，请点完成";
+                if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
+                return;
+            }
+        } else if (res == StitchResult::Stitched) {
+            m_noChangeCount = 0;
+            int h = RectHeight(m_rect);
+            if (m_lastStitchDy > (h * 55) / 100) {
+                m_autoWheelNotches = 1;
+            } else if (m_lastStitchDy > 0 && m_lastStitchDy < (h * 15) / 100 && m_autoWheelNotches < 3) {
+                ++m_autoWheelNotches;
+            }
+        } else if (res == StitchResult::ScrolledUp) {
+            m_noChangeCount = 0;
+        }
+
+        SendWheelNotches(-m_autoWheelNotches);
     }
 
     void FinishCopy() {
@@ -1490,8 +1649,8 @@ private:
                 if (wParam == TIMER_INIT_CAPTURE) {
                     KillTimer(m_barWnd, TIMER_INIT_CAPTURE);
                     CaptureAndStitchOnce();
-                    // 启动 120ms 定时检测，支持用户直接手动滚轮实时拼接
-                    SetTimer(m_barWnd, TIMER_POLL_CAPTURE, 120, nullptr);
+                    // 启动 80ms 定时检测，支持用户直接手动滚轮实时拼接
+                    SetTimer(m_barWnd, TIMER_POLL_CAPTURE, 80, nullptr);
                     return 0;
                 }
                 if (wParam == TIMER_POLL_CAPTURE) {
@@ -1551,6 +1710,9 @@ private:
     bool m_trackingMouse = false;
     bool m_autoScroll = false;
     int m_noChangeCount = 0;
+    int m_autoFailCount = 0;
+    int m_autoWheelNotches = 2;
+    int m_lastStitchDy = 0;
     int m_flashTicks = 0;
     std::wstring m_statusNote;
 };

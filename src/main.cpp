@@ -1232,6 +1232,107 @@ int RunSelfTest(HINSTANCE hInst) {
         snap::TrimProcessMemory(true);
     }
 
+    // 回归测试 7：中途动态出现吸顶栏 + 失配静止去重 + 上滑无缝恢复
+    {
+        const int W = 320, H = 240, kDynTop = 32;
+        const int kDocH = 900;
+        std::vector<uint32_t> doc(static_cast<size_t>(W) * kDocH);
+        for (int y = 0; y < kDocH; ++y) {
+            for (int x = 0; x < W; ++x) {
+                uint32_t r = static_cast<uint32_t>((y * 9 + x * 5 + (y / 11) * 37) & 0xFF);
+                uint32_t g = static_cast<uint32_t>((y * 13 + x * 3 + (x / 19) * 31) & 0xFF);
+                uint32_t b = static_cast<uint32_t>((y * 5 + x * 7 + ((x ^ y) & 0x3F)) & 0xFF);
+                doc[static_cast<size_t>(y) * W + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+        }
+        auto makeDynFrame = [&](int scrollOffset, bool withSticky) {
+            std::vector<uint32_t> f(static_cast<size_t>(W) * H);
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    if (withSticky && y < kDynTop) {
+                        uint32_t v = static_cast<uint32_t>((x * 7 + y * 11) & 0xFF);
+                        f[static_cast<size_t>(y) * W + x] = 0xFF182848u | (v << 8) | (255u - v);
+                    } else {
+                        int dy = scrollOffset + y;
+                        f[static_cast<size_t>(y) * W + x] = doc[static_cast<size_t>(dy) * W + x];
+                    }
+                }
+            }
+            return f;
+        };
+
+        snap::ScrollStitcher dynStitcher;
+        int dy = 0;
+        auto d0 = makeDynFrame(0, false);
+        auto d1 = makeDynFrame(80, false);
+        // 滚动中途突然出现 32px 吸顶栏，若 m_stickyTop 被单向锁死为 0 就会失败
+        auto d2 = makeDynFrame(160, true);
+        auto d3 = makeDynFrame(240, true);
+        auto dFar = makeDynFrame(620, true);
+        auto dRecover = makeDynFrame(120, true);
+        auto dNext = makeDynFrame(310, true);
+
+        if (dynStitcher.AppendFrame(d0.data(), W, H) != snap::StitchResult::FirstFrame) return 68;
+        if (dynStitcher.AppendFrame(d1.data(), W, H, &dy) != snap::StitchResult::Stitched || dy != 80) return 69;
+        if (dynStitcher.AppendFrame(d2.data(), W, H, &dy) != snap::StitchResult::Stitched || dy != 80) return 70;
+        if (dynStitcher.AppendFrame(d3.data(), W, H, &dy) != snap::StitchResult::Stitched || dy != 80) return 71;
+        if (dynStitcher.Height() != H + 240) return 72;
+
+        // 连续输入同一失配帧：应保持失配且 FailStreak 递增
+        if (dynStitcher.AppendFrame(dFar.data(), W, H, &dy) != snap::StitchResult::MatchFailed) return 73;
+        if (dynStitcher.FailStreak() != 1) return 74;
+        if (dynStitcher.AppendFrame(dFar.data(), W, H, &dy) != snap::StitchResult::MatchFailed) return 75;
+
+        // 上滑回退到已拼区域后可立即重定位并继续向下接续拼接
+        if (dynStitcher.AppendFrame(dRecover.data(), W, H, &dy) != snap::StitchResult::ScrolledUp) return 76;
+        if (dynStitcher.FailStreak() != 0) return 77;
+        if (dynStitcher.AppendFrame(dNext.data(), W, H, &dy) != snap::StitchResult::Stitched || dy != 70) return 78;
+        if (dynStitcher.Height() != H + 310) return 79;
+        dynStitcher.Reset(0, 0);
+        if (dynStitcher.CapacityBytes() != 0) return 80;
+    }
+
+    // 回归测试 8：长画布（>3000px）在 FindFrameInCanvas 自适应步长路径下的跨多屏回滚重定位
+    {
+        const int W = 320, H = 240;
+        const int kLongDocH = 3800;
+        std::vector<uint32_t> longDoc(static_cast<size_t>(W) * kLongDocH);
+        for (int y = 0; y < kLongDocH; ++y) {
+            for (int x = 0; x < W; ++x) {
+                uint32_t r = static_cast<uint32_t>((y * 11 + x * 3 + (y / 23) * 53) & 0xFF);
+                uint32_t g = static_cast<uint32_t>((y * 7 + x * 13 + ((y >> 5) * 41)) & 0xFF);
+                uint32_t b = static_cast<uint32_t>((y * 19 + x * 5 + ((x ^ (y >> 2)) & 0x7F)) & 0xFF);
+                longDoc[static_cast<size_t>(y) * W + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+        }
+        auto makeLongFrame = [&](int offset) {
+            std::vector<uint32_t> f(static_cast<size_t>(W) * H);
+            memcpy(f.data(), longDoc.data() + static_cast<size_t>(offset) * W,
+                   static_cast<size_t>(W) * H * sizeof(uint32_t));
+            return f;
+        };
+
+        snap::ScrollStitcher longStitcher;
+        auto l0 = makeLongFrame(0);
+        if (longStitcher.AppendFrame(l0.data(), W, H) != snap::StitchResult::FirstFrame) return 81;
+        int dy = 0;
+        for (int off = 100; off <= 3000; off += 100) {
+            auto lf = makeLongFrame(off);
+            if (longStitcher.AppendFrame(lf.data(), W, H, &dy) != snap::StitchResult::Stitched || dy != 100) {
+                return 82;
+            }
+        }
+        if (longStitcher.Height() != H + 3000) return 83;
+
+        // 模拟大幅回滚到 600px 位置（距底部超过 2400px，走 FindFrameInCanvas 自适应步长路径）
+        auto lBack = makeLongFrame(600);
+        if (longStitcher.AppendFrame(lBack.data(), W, H, &dy) != snap::StitchResult::ScrolledUp) return 84;
+        // 滑回底部接续拼接
+        auto lTail = makeLongFrame(3080);
+        if (longStitcher.AppendFrame(lTail.data(), W, H, &dy) != snap::StitchResult::Stitched || dy != 80) return 85;
+        if (longStitcher.Height() != H + 3080) return 86;
+    }
+
     return 0;
 }
 
