@@ -1333,6 +1333,72 @@ int RunSelfTest(HINSTANCE hInst) {
         if (longStitcher.Height() != H + 3080) return 86;
     }
 
+    // 回归测试 9：标注二次编辑（命中检测、控制手柄、整体平移）
+    {
+        // 矩形：命中边框、不命中内部空白、命中角点手柄、平移生效
+        snap::Annotation rectAnn;
+        rectAnn.type = snap::ToolType::Rect;
+        rectAnn.strokeWidth = 4;
+        rectAnn.start = { 100, 100 };
+        rectAnn.end = { 260, 220 };
+        if (!snap::HitTestAnnotationBody(rectAnn, { 100, 150 }, 1.0f)) return 87;
+        if (snap::HitTestAnnotationBody(rectAnn, { 180, 160 }, 1.0f)) return 88;
+        if (snap::HitTestAnnotationHandle(rectAnn, { 100, 100 }, 1.0f) != snap::AnnHandle::TL) return 89;
+        if (snap::HitTestAnnotationHandle(rectAnn, { 260, 220 }, 1.0f) != snap::AnnHandle::BR) return 90;
+        snap::TranslateAnnotation(rectAnn, 25, -15);
+        if (rectAnn.start.x != 125 || rectAnn.start.y != 85 || rectAnn.end.x != 285 || rectAnn.end.y != 205) return 91;
+
+        // 椭圆：命中轮廓、不命中圆心空白
+        snap::Annotation ellAnn;
+        ellAnn.type = snap::ToolType::Ellipse;
+        ellAnn.strokeWidth = 4;
+        ellAnn.start = { 100, 100 };
+        ellAnn.end = { 300, 200 };
+        if (!snap::HitTestAnnotationBody(ellAnn, { 200, 100 }, 1.0f)) return 92;
+        if (snap::HitTestAnnotationBody(ellAnn, { 200, 150 }, 1.0f)) return 93;
+
+        // 箭头：命中箭身、命中起终点手柄、不命中远处
+        snap::Annotation arrowAnn;
+        arrowAnn.type = snap::ToolType::Arrow;
+        arrowAnn.strokeWidth = 4;
+        arrowAnn.start = { 50, 50 };
+        arrowAnn.end = { 250, 50 };
+        if (!snap::HitTestAnnotationBody(arrowAnn, { 150, 52 }, 1.0f)) return 94;
+        if (snap::HitTestAnnotationBody(arrowAnn, { 150, 90 }, 1.0f)) return 95;
+        if (snap::HitTestAnnotationHandle(arrowAnn, { 50, 50 }, 1.0f) != snap::AnnHandle::Start) return 96;
+        if (snap::HitTestAnnotationHandle(arrowAnn, { 250, 50 }, 1.0f) != snap::AnnHandle::End) return 97;
+
+        // 序号标记：命中圆内、不命中圆外、平移生效
+        snap::Annotation stepAnn;
+        stepAnn.type = snap::ToolType::Step;
+        stepAnn.strokeWidth = 4;
+        stepAnn.stepNumber = 1;
+        stepAnn.start = { 120, 140 };
+        if (!snap::HitTestAnnotationBody(stepAnn, { 125, 145 }, 1.0f)) return 98;
+        if (snap::HitTestAnnotationBody(stepAnn, { 170, 140 }, 1.0f)) return 99;
+        snap::TranslateAnnotation(stepAnn, 30, 10);
+        if (stepAnn.start.x != 150 || stepAnn.start.y != 150) return 100;
+
+        // 画笔折线：命中线段、不命中远处、平移同步更新所有点
+        snap::Annotation penAnn;
+        penAnn.type = snap::ToolType::Pen;
+        penAnn.strokeWidth = 4;
+        penAnn.points = { { 10, 10 }, { 110, 10 }, { 110, 110 } };
+        if (!snap::HitTestAnnotationBody(penAnn, { 60, 12 }, 1.0f)) return 101;
+        if (snap::HitTestAnnotationBody(penAnn, { 40, 80 }, 1.0f)) return 102;
+        snap::TranslateAnnotation(penAnn, 5, 7);
+        if (penAnn.points[0].x != 15 || penAnn.points[2].y != 117) return 103;
+
+        // 文字标注：命中文本框、不命中外部
+        snap::Annotation txtAnn;
+        txtAnn.type = snap::ToolType::Text;
+        txtAnn.fontSize = 20;
+        txtAnn.start = { 200, 200 };
+        txtAnn.text = L"测试标注文字";
+        if (!snap::HitTestAnnotationBody(txtAnn, { 220, 210 }, 1.0f)) return 104;
+        if (snap::HitTestAnnotationBody(txtAnn, { 100, 100 }, 1.0f)) return 105;
+    }
+
     return 0;
 }
 

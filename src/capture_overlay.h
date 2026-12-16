@@ -50,9 +50,17 @@ public:
         m_hoverWinRect = { 0, 0, 0, 0 };
         m_tool = ToolType::None;
         m_annotations.clear();
+        m_undoStack.clear();
         m_redoStack.clear();
         m_stepCounter = 1;
         m_isDrawing = false;
+        m_selectedAnnIdx = -1;
+        m_hoverAnnIdx = -1;
+        m_hoverAnnHandle = AnnHandle::None;
+        m_annDragHandle = AnnHandle::None;
+        m_annDragMoved = false;
+        m_annDragOrig = {};
+        m_editingTextAnnIdx = -1;
         m_hoverBtnIdx = -1;
         m_hoverColorIdx = -1;
         m_hoverSizeIdx = -1;
@@ -89,7 +97,8 @@ public:
 
     void Close() {
         bool hadResources = (m_hwnd != nullptr || m_backDC != nullptr || m_srcDC != nullptr ||
-                             m_screen.hBitmap != nullptr || !m_annotations.empty() || !m_redoStack.empty());
+                             m_screen.hBitmap != nullptr || !m_annotations.empty() ||
+                             !m_undoStack.empty() || !m_redoStack.empty());
         if (GetCapture() == m_hwnd) ReleaseCapture();
         CancelTextEdit();
         if (m_hwnd && IsWindow(m_hwnd)) {
@@ -100,8 +109,16 @@ public:
         FreeBackBuffer();
         m_screen.Reset();
         std::vector<Annotation>().swap(m_annotations);
-        std::vector<Annotation>().swap(m_redoStack);
+        std::vector<HistoryState>().swap(m_undoStack);
+        std::vector<HistoryState>().swap(m_redoStack);
         m_currentDraw = {};
+        m_selectedAnnIdx = -1;
+        m_hoverAnnIdx = -1;
+        m_hoverAnnHandle = AnnHandle::None;
+        m_annDragHandle = AnnHandle::None;
+        m_annDragMoved = false;
+        m_annDragOrig = {};
+        m_editingTextAnnIdx = -1;
         std::vector<ToolbarBtn>().swap(m_toolbarBtns);
         std::vector<RECT>().swap(m_sizeRects);
         std::vector<RECT>().swap(m_colorRects);
@@ -117,6 +134,11 @@ private:
         None, MoveSel,
         ResizeTL, ResizeT, ResizeTR, ResizeR,
         ResizeBR, ResizeB, ResizeBL, ResizeL
+    };
+
+    struct HistoryState {
+        std::vector<Annotation> annotations;
+        int stepCounter = 1;
     };
 
     struct ToolbarBtn {
@@ -181,8 +203,8 @@ private:
         }
     }
 
-    // 8 个选区手柄命中检测
-    DragMode HitTestSelection(POINT pt) const {
+    // 8 个选区边框/角点手柄命中检测（不含内部 MoveSel）
+    DragMode HitTestSelectionBorder(POINT pt) const {
         if (m_phase != Phase::Editing) return DragMode::None;
         int tol = static_cast<int>(7 * m_scale);
         int l = m_selRect.left, t = m_selRect.top, r = m_selRect.right, b = m_selRect.bottom;
@@ -200,11 +222,18 @@ private:
         if (nearPt(mx, b) || (std::abs(pt.y - b) <= tol && pt.x > l + tol && pt.x < r - tol)) return DragMode::ResizeB;
         if (nearPt(l, my) || (std::abs(pt.x - l) <= tol && pt.y > t + tol && pt.y < b - tol)) return DragMode::ResizeL;
         if (nearPt(r, my) || (std::abs(pt.x - r) <= tol && pt.y > t + tol && pt.y < b - tol)) return DragMode::ResizeR;
-
-        if (PointInRect(pt, m_selRect) && m_tool == ToolType::None) {
-            return DragMode::MoveSel;
-        }
         return DragMode::None;
+    }
+
+    int HitTestAnyAnnotation(POINT pt) const {
+        if (m_phase != Phase::Editing) return -1;
+        for (int i = static_cast<int>(m_annotations.size()) - 1; i >= 0; --i) {
+            if (i == m_editingTextAnnIdx) continue;
+            if (HitTestAnnotationBody(m_annotations[i], pt, m_scale)) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     HCURSOR GetCursorForDragMode(DragMode dm) const {
@@ -220,6 +249,78 @@ private:
             case DragMode::MoveSel:  return LoadCursorW(nullptr, IDC_SIZEALL);
             default:                 return LoadCursorW(nullptr, IDC_CROSS);
         }
+    }
+
+    HCURSOR GetCursorForAnnHandle(AnnHandle h) const {
+        switch (h) {
+            case AnnHandle::TL:
+            case AnnHandle::BR:    return LoadCursorW(nullptr, IDC_SIZENWSE);
+            case AnnHandle::TR:
+            case AnnHandle::BL:    return LoadCursorW(nullptr, IDC_SIZENESW);
+            case AnnHandle::T:
+            case AnnHandle::B:     return LoadCursorW(nullptr, IDC_SIZENS);
+            case AnnHandle::L:
+            case AnnHandle::R:     return LoadCursorW(nullptr, IDC_SIZEWE);
+            case AnnHandle::Start:
+            case AnnHandle::End:   return LoadCursorW(nullptr, IDC_HAND);
+            case AnnHandle::Move:  return LoadCursorW(nullptr, IDC_SIZEALL);
+            default:               return LoadCursorW(nullptr, IDC_CROSS);
+        }
+    }
+
+    void PushUndoSnapshot(std::vector<Annotation> anns, int stepCounter) {
+        constexpr size_t kMaxUndoDepth = 100;
+        if (m_undoStack.size() >= kMaxUndoDepth) {
+            m_undoStack.erase(m_undoStack.begin());
+        }
+        m_undoStack.push_back({ std::move(anns), stepCounter });
+        m_redoStack.clear();
+    }
+
+    void PushCurrentToUndo() {
+        PushUndoSnapshot(m_annotations, m_stepCounter);
+    }
+
+    void RecomputeStepCounter() {
+        int maxStep = 0;
+        for (const auto& a : m_annotations) {
+            if (a.type == ToolType::Step && a.stepNumber > maxStep) {
+                maxStep = a.stepNumber;
+            }
+        }
+        m_stepCounter = maxStep + 1;
+    }
+
+    void SyncSubBarFromAnnotation(const Annotation& a) {
+        if (a.type != ToolType::Mosaic) {
+            for (int i = 0; i < static_cast<int>(_countof(kColorPresets)); ++i) {
+                if (kColorPresets[i].rgb == a.color) {
+                    m_colorIdx = i;
+                    break;
+                }
+            }
+        }
+        int bestIdx = m_sizeIdx;
+        int bestDiff = 0x7fffffff;
+        for (int i = 0; i < 3; ++i) {
+            int presetVal = (a.type == ToolType::Text)
+                ? static_cast<int>(kFontPresets[i] * m_scale)
+                : ((a.type == ToolType::Mosaic) ? kMosaicPresets[i] : kStrokePresets[i]);
+            int curVal = (a.type == ToolType::Text) ? a.fontSize : a.strokeWidth;
+            int diff = std::abs(presetVal - curVal);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                bestIdx = i;
+            }
+        }
+        m_sizeIdx = bestIdx;
+    }
+
+    ToolType GetSubBarToolType() const {
+        if (m_selectedAnnIdx >= 0 && m_selectedAnnIdx < static_cast<int>(m_annotations.size())) {
+            return m_annotations[m_selectedAnnIdx].type;
+        }
+        return m_tool;
     }
 
     // 计算浮动工具栏与二级属性栏布局
@@ -269,7 +370,8 @@ private:
 
         // 确定工具栏位置：优先选区右下方，放不下放右上方，再放不下贴内侧底部
         int margin = static_cast<int>(8 * m_scale);
-        bool hasSub = (m_tool != ToolType::None);
+        ToolType subTool = GetSubBarToolType();
+        bool hasSub = (subTool != ToolType::None);
         int subH = hasSub ? static_cast<int>(36 * m_scale) : 0;
         int needH = barH + (hasSub ? (subH + static_cast<int>(6 * m_scale)) : 0);
 
@@ -305,7 +407,7 @@ private:
             int subPadX = static_cast<int>(10 * m_scale);
             int szItemW = static_cast<int>(24 * m_scale);
             int colItemW = static_cast<int>(22 * m_scale);
-            bool showColors = (m_tool != ToolType::Mosaic);
+            bool showColors = (subTool != ToolType::Mosaic);
 
             int subW = subPadX * 2 + szItemW * 3;
             if (showColors) {
@@ -338,8 +440,18 @@ private:
     // ============================================================
     // 文字输入框管理（原生 EDIT 控件，完美支持中文输入法）
     // ============================================================
-    void BeginTextEdit(POINT localPt) {
+    void BeginTextEdit(POINT localPt, int editExistingIdx = -1) {
         CommitTextEdit();
+        m_editingTextAnnIdx = -1;
+        std::wstring initialText;
+        if (editExistingIdx >= 0 && editExistingIdx < static_cast<int>(m_annotations.size()) &&
+            m_annotations[editExistingIdx].type == ToolType::Text) {
+            m_editingTextAnnIdx = editExistingIdx;
+            const auto& existing = m_annotations[editExistingIdx];
+            SyncSubBarFromAnnotation(existing);
+            localPt = { existing.start.x - 3, existing.start.y - 3 };
+            initialText = existing.text;
+        }
         m_textOrigin = localPt;
 
         int fontPx = static_cast<int>(kFontPresets[m_sizeIdx] * m_scale);
@@ -355,7 +467,7 @@ private:
         m_textOrigin = { ex, ey };
 
         m_textEdit = CreateWindowExW(
-            0, L"EDIT", L"",
+            0, L"EDIT", initialText.c_str(),
             WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
             ex, ey, editW, editH,
             m_hwnd, reinterpret_cast<HMENU>(101), m_hInst, nullptr);
@@ -363,6 +475,11 @@ private:
         if (m_textEdit) {
             SendMessageW(m_textEdit, WM_SETFONT, reinterpret_cast<WPARAM>(m_textFont), TRUE);
             SetWindowSubclassProc(m_textEdit);
+            AutoResizeTextEdit();
+            if (!initialText.empty()) {
+                int len = static_cast<int>(initialText.size());
+                SendMessageW(m_textEdit, EM_SETSEL, len, len);
+            }
             SetFocus(m_textEdit);
         }
     }
@@ -410,33 +527,54 @@ private:
 
     void CommitTextEdit() {
         if (!m_textEdit) return;
+        int editIdx = m_editingTextAnnIdx;
         int len = GetWindowTextLengthW(m_textEdit);
+        std::wstring txt;
+        bool hasNonSpace = false;
         if (len > 0) {
-            std::wstring txt(static_cast<size_t>(len), L'\0');
+            txt.resize(static_cast<size_t>(len));
             GetWindowTextW(m_textEdit, &txt[0], len + 1);
-            // 去除首尾空白校验
-            bool hasNonSpace = false;
             for (wchar_t c : txt) {
                 if (c != L' ' && c != L'\r' && c != L'\n' && c != L'\t') {
                     hasNonSpace = true;
                     break;
                 }
             }
-            if (hasNonSpace) {
-                Annotation a;
-                a.type = ToolType::Text;
-                a.color = kColorPresets[m_colorIdx].rgb;
-                a.fontSize = static_cast<int>(kFontPresets[m_sizeIdx] * m_scale);
-                a.start = { m_textOrigin.x + 3, m_textOrigin.y + 3 };
-                a.text = std::move(txt);
-                m_annotations.push_back(std::move(a));
-                m_redoStack.clear();
+        }
+
+        if (editIdx >= 0 && editIdx < static_cast<int>(m_annotations.size())) {
+            auto& target = m_annotations[editIdx];
+            COLORREF newColor = kColorPresets[m_colorIdx].rgb;
+            int newFontSize = static_cast<int>(kFontPresets[m_sizeIdx] * m_scale);
+            if (!hasNonSpace) {
+                PushCurrentToUndo();
+                m_annotations.erase(m_annotations.begin() + editIdx);
+                m_selectedAnnIdx = -1;
+            } else if (target.text != txt || target.color != newColor || target.fontSize != newFontSize) {
+                PushCurrentToUndo();
+                target.text = std::move(txt);
+                target.color = newColor;
+                target.fontSize = newFontSize;
+                m_selectedAnnIdx = editIdx;
+            } else {
+                m_selectedAnnIdx = editIdx;
             }
+        } else if (hasNonSpace) {
+            PushCurrentToUndo();
+            Annotation a;
+            a.type = ToolType::Text;
+            a.color = kColorPresets[m_colorIdx].rgb;
+            a.fontSize = static_cast<int>(kFontPresets[m_sizeIdx] * m_scale);
+            a.start = { m_textOrigin.x + 3, m_textOrigin.y + 3 };
+            a.text = std::move(txt);
+            m_annotations.push_back(std::move(a));
+            m_selectedAnnIdx = static_cast<int>(m_annotations.size()) - 1;
         }
         CancelTextEdit();
     }
 
     void CancelTextEdit() {
+        m_editingTextAnnIdx = -1;
         if (m_textEdit) {
             HWND h = m_textEdit;
             m_textEdit = nullptr;
@@ -555,29 +693,48 @@ private:
 
     void ActionUndo() {
         CommitTextEdit();
-        if (m_annotations.empty()) return;
-        if (m_annotations.back().type == ToolType::Step && m_stepCounter > 1) {
-            --m_stepCounter;
-        }
-        m_redoStack.push_back(std::move(m_annotations.back()));
-        m_annotations.pop_back();
+        if (m_undoStack.empty()) return;
+        m_redoStack.push_back({ m_annotations, m_stepCounter });
+        m_annotations = std::move(m_undoStack.back().annotations);
+        m_stepCounter = m_undoStack.back().stepCounter;
+        m_undoStack.pop_back();
+        m_selectedAnnIdx = -1;
+        m_hoverAnnIdx = -1;
+        m_hoverAnnHandle = AnnHandle::None;
         Redraw();
     }
 
     void ActionRedo() {
         CommitTextEdit();
         if (m_redoStack.empty()) return;
-        if (m_redoStack.back().type == ToolType::Step) {
-            ++m_stepCounter;
-        }
-        m_annotations.push_back(std::move(m_redoStack.back()));
+        m_undoStack.push_back({ m_annotations, m_stepCounter });
+        m_annotations = std::move(m_redoStack.back().annotations);
+        m_stepCounter = m_redoStack.back().stepCounter;
         m_redoStack.pop_back();
+        m_selectedAnnIdx = -1;
+        m_hoverAnnIdx = -1;
+        m_hoverAnnHandle = AnnHandle::None;
+        Redraw();
+    }
+
+    void ActionDeleteSelectedAnnotation() {
+        if (m_selectedAnnIdx < 0 || m_selectedAnnIdx >= static_cast<int>(m_annotations.size())) return;
+        PushCurrentToUndo();
+        bool wasStep = (m_annotations[m_selectedAnnIdx].type == ToolType::Step);
+        m_annotations.erase(m_annotations.begin() + m_selectedAnnIdx);
+        m_selectedAnnIdx = -1;
+        m_hoverAnnIdx = -1;
+        m_hoverAnnHandle = AnnHandle::None;
+        if (wasStep) {
+            RecomputeStepCounter();
+        }
         Redraw();
     }
 
     void HandleToolbarClick(ToolbarAction act) {
         auto toggleTool = [&](ToolType t) {
             CommitTextEdit();
+            m_selectedAnnIdx = -1;
             m_tool = (m_tool == t) ? ToolType::None : t;
             Redraw();
         };
@@ -649,13 +806,26 @@ private:
         // 3. 在选区内部裁剪绘制全部标注 + 正在绘制的临时标注
         if (m_phase == Phase::Editing && hasActive) {
             g.SetClip(Gdiplus::Rect(m_selRect.left, m_selRect.top, RectWidth(m_selRect), RectHeight(m_selRect)));
-            for (const auto& a : m_annotations) {
-                DrawAnnotation(g, a, m_screen, 0, 0);
+            for (int i = 0; i < static_cast<int>(m_annotations.size()); ++i) {
+                if (i == m_editingTextAnnIdx) continue;
+                DrawAnnotation(g, m_annotations[i], m_screen, 0, 0);
             }
             if (m_isDrawing) {
                 DrawAnnotation(g, m_currentDraw, m_screen, 0, 0);
             }
             g.ResetClip();
+
+            // 在裁剪外绘制悬停提示与选中选框/手柄（避免贴边手柄被裁切）
+            if (!m_isDrawing && !m_textEdit) {
+                if (m_hoverAnnIdx >= 0 && m_hoverAnnIdx != m_selectedAnnIdx &&
+                    m_hoverAnnIdx < static_cast<int>(m_annotations.size()) &&
+                    m_annDragHandle == AnnHandle::None && m_dragMode == DragMode::None) {
+                    DrawAnnotationSelection(g, m_annotations[m_hoverAnnIdx], false, m_scale);
+                }
+                if (m_selectedAnnIdx >= 0 && m_selectedAnnIdx < static_cast<int>(m_annotations.size())) {
+                    DrawAnnotationSelection(g, m_annotations[m_selectedAnnIdx], true, m_scale);
+                }
+            }
         }
 
         // 4. 选区边框 + 8 个调整手柄
@@ -795,7 +965,7 @@ private:
             const auto& b = m_toolbarBtns[i];
             bool active = IsToolActive(b.action);
             bool hovered = (static_cast<int>(i) == m_hoverBtnIdx);
-            bool disabled = (b.action == ToolbarAction::Undo && m_annotations.empty()) ||
+            bool disabled = (b.action == ToolbarAction::Undo && m_undoStack.empty()) ||
                             (b.action == ToolbarAction::Redo && m_redoStack.empty());
 
             if (active || (hovered && !disabled)) {
@@ -941,6 +1111,16 @@ private:
                 if (m_phase == Phase::Selecting) {
                     m_phase = Phase::Hovering;
                 }
+                if (m_annDragHandle != AnnHandle::None) {
+                    if (m_annDragMoved && m_selectedAnnIdx >= 0 &&
+                        m_selectedAnnIdx < static_cast<int>(m_annotations.size())) {
+                        std::swap(m_annotations[m_selectedAnnIdx], m_annDragOrig);
+                        PushCurrentToUndo();
+                        std::swap(m_annotations[m_selectedAnnIdx], m_annDragOrig);
+                    }
+                    m_annDragHandle = AnnHandle::None;
+                    m_annDragMoved = false;
+                }
                 m_dragMode = DragMode::None;
                 m_isDrawing = false;
                 m_pressedToolbarBtn = -1;
@@ -955,13 +1135,38 @@ private:
                             SetCursor(LoadCursorW(nullptr, IDC_HAND));
                             return TRUE;
                         }
+                        if (m_annDragHandle != AnnHandle::None) {
+                            SetCursor(GetCursorForAnnHandle(m_annDragHandle));
+                            return TRUE;
+                        }
+                        if (m_dragMode != DragMode::None) {
+                            SetCursor(GetCursorForDragMode(m_dragMode));
+                            return TRUE;
+                        }
+                        if (!m_isDrawing && !m_textEdit) {
+                            if (m_selectedAnnIdx >= 0 && m_selectedAnnIdx < static_cast<int>(m_annotations.size())) {
+                                AnnHandle ah = HitTestAnnotationHandle(m_annotations[m_selectedAnnIdx], m_cursorLocal, m_scale);
+                                if (ah != AnnHandle::None) {
+                                    SetCursor(GetCursorForAnnHandle(ah));
+                                    return TRUE;
+                                }
+                            }
+                            DragMode borderDm = HitTestSelectionBorder(m_cursorLocal);
+                            if (borderDm != DragMode::None) {
+                                SetCursor(GetCursorForDragMode(borderDm));
+                                return TRUE;
+                            }
+                            if (HitTestAnyAnnotation(m_cursorLocal) >= 0) {
+                                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                                return TRUE;
+                            }
+                        }
                         if (m_tool == ToolType::Text && PointInRect(m_cursorLocal, m_selRect)) {
                             SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
                             return TRUE;
                         }
-                        DragMode dm = (m_dragMode != DragMode::None) ? m_dragMode : HitTestSelection(m_cursorLocal);
-                        if (dm != DragMode::None) {
-                            SetCursor(GetCursorForDragMode(dm));
+                        if (m_tool == ToolType::None && PointInRect(m_cursorLocal, m_selRect)) {
+                            SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
                             return TRUE;
                         }
                     }
@@ -1002,14 +1207,35 @@ private:
                             if (PointInRect(pt, m_sizeRects[i])) {
                                 m_sizeIdx = i;
                                 if (m_textEdit) {
-                                    // 同步更新正在输入的字号
+                                    // 同步更新正在输入的字号（先切换新字体再释放旧句柄，避免悬空 GDI 句柄）
                                     int fontPx = static_cast<int>(kFontPresets[m_sizeIdx] * m_scale);
-                                    if (m_textFont) DeleteObject(m_textFont);
-                                    m_textFont = CreateFontW(-fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-                                    SendMessageW(m_textEdit, WM_SETFONT, reinterpret_cast<WPARAM>(m_textFont), TRUE);
-                                    AutoResizeTextEdit();
+                                    HFONT newFont = CreateFontW(-fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+                                    if (newFont) {
+                                        HFONT oldFont = m_textFont;
+                                        m_textFont = newFont;
+                                        SendMessageW(m_textEdit, WM_SETFONT, reinterpret_cast<WPARAM>(m_textFont), TRUE);
+                                        if (oldFont) DeleteObject(oldFont);
+                                        AutoResizeTextEdit();
+                                    }
+                                } else if (m_selectedAnnIdx >= 0 && m_selectedAnnIdx < static_cast<int>(m_annotations.size())) {
+                                    auto& ann = m_annotations[m_selectedAnnIdx];
+                                    if (ann.type == ToolType::Text) {
+                                        int newFs = static_cast<int>(kFontPresets[m_sizeIdx] * m_scale);
+                                        if (ann.fontSize != newFs) {
+                                            PushCurrentToUndo();
+                                            ann.fontSize = newFs;
+                                        }
+                                    } else {
+                                        int newSw = (ann.type == ToolType::Mosaic)
+                                            ? kMosaicPresets[m_sizeIdx]
+                                            : kStrokePresets[m_sizeIdx];
+                                        if (ann.strokeWidth != newSw) {
+                                            PushCurrentToUndo();
+                                            ann.strokeWidth = newSw;
+                                        }
+                                    }
                                 }
                                 Redraw();
                                 return 0;
@@ -1018,7 +1244,16 @@ private:
                         for (int i = 0; i < static_cast<int>(m_colorRects.size()); ++i) {
                             if (PointInRect(pt, m_colorRects[i])) {
                                 m_colorIdx = i;
-                                if (m_textEdit) InvalidateRect(m_textEdit, nullptr, TRUE);
+                                if (m_textEdit) {
+                                    InvalidateRect(m_textEdit, nullptr, TRUE);
+                                } else if (m_selectedAnnIdx >= 0 && m_selectedAnnIdx < static_cast<int>(m_annotations.size())) {
+                                    auto& ann = m_annotations[m_selectedAnnIdx];
+                                    COLORREF newCol = kColorPresets[m_colorIdx].rgb;
+                                    if (ann.type != ToolType::Mosaic && ann.color != newCol) {
+                                        PushCurrentToUndo();
+                                        ann.color = newCol;
+                                    }
+                                }
                                 Redraw();
                                 return 0;
                             }
@@ -1031,15 +1266,32 @@ private:
                         CommitTextEdit();
                         Redraw();
                         if (m_tool == ToolType::Text && PointInRect(pt, m_selRect)) {
-                            BeginTextEdit(pt);
+                            int hitIdx = HitTestAnyAnnotation(pt);
+                            if (hitIdx < 0) {
+                                BeginTextEdit(pt);
+                            }
                         }
                         return 0;
                     }
 
-                    // 优先判断选区 8 手柄调整或拖动
-                    DragMode dm = HitTestSelection(pt);
-                    if (dm != DragMode::None) {
-                        m_dragMode = dm;
+                    // 1. 最高优先级：命中当前已选中标注的控制手柄（箭头端点 / 矩形椭圆8手柄）
+                    if (m_selectedAnnIdx >= 0 && m_selectedAnnIdx < static_cast<int>(m_annotations.size())) {
+                        AnnHandle ah = HitTestAnnotationHandle(m_annotations[m_selectedAnnIdx], pt, m_scale);
+                        if (ah != AnnHandle::None) {
+                            m_annDragHandle = ah;
+                            m_annDragStartPt = pt;
+                            m_annDragOrig = m_annotations[m_selectedAnnIdx];
+                            m_annDragMoved = false;
+                            SetCapture(m_hwnd);
+                            Redraw();
+                            return 0;
+                        }
+                    }
+
+                    // 2. 选区 8 个调整手柄（边框与四角）
+                    DragMode borderDm = HitTestSelectionBorder(pt);
+                    if (borderDm != DragMode::None) {
+                        m_dragMode = borderDm;
                         m_dragStartPt = pt;
                         m_dragStartSel = m_selRect;
                         SetCapture(m_hwnd);
@@ -1047,13 +1299,53 @@ private:
                         return 0;
                     }
 
-                    // 选区内启动绘图工具
+                    // 3. 命中已有标注本体：选中并立即进入拖动模式（参考微信截图手感）
+                    int hitAnn = HitTestAnyAnnotation(pt);
+                    if (hitAnn >= 0) {
+                        m_selectedAnnIdx = hitAnn;
+                        SyncSubBarFromAnnotation(m_annotations[hitAnn]);
+                        m_annDragHandle = AnnHandle::Move;
+                        m_annDragStartPt = pt;
+                        m_annDragOrig = m_annotations[hitAnn];
+                        m_annDragMoved = false;
+                        SetCapture(m_hwnd);
+                        Redraw();
+                        return 0;
+                    }
+
+                    // 4. 点击空白处：取消当前标注选中
+                    if (m_selectedAnnIdx >= 0) {
+                        m_selectedAnnIdx = -1;
+                        if (m_tool == ToolType::None) {
+                            if (PointInRect(pt, m_selRect)) {
+                                m_dragMode = DragMode::MoveSel;
+                                m_dragStartPt = pt;
+                                m_dragStartSel = m_selRect;
+                                SetCapture(m_hwnd);
+                            }
+                            Redraw();
+                            return 0;
+                        }
+                    }
+
+                    // 5. 无工具时点击选区空白处：整体拖动选区
+                    if (m_tool == ToolType::None && PointInRect(pt, m_selRect)) {
+                        m_dragMode = DragMode::MoveSel;
+                        m_dragStartPt = pt;
+                        m_dragStartSel = m_selRect;
+                        SetCapture(m_hwnd);
+                        Redraw();
+                        return 0;
+                    }
+
+                    // 6. 选区内启动绘图工具
                     if (m_tool != ToolType::None && PointInRect(pt, m_selRect)) {
                         if (m_tool == ToolType::Text) {
                             BeginTextEdit(pt);
                             return 0;
                         }
                         if (m_tool == ToolType::Step) {
+                            PushCurrentToUndo();
                             Annotation a;
                             a.type = ToolType::Step;
                             a.color = kColorPresets[m_colorIdx].rgb;
@@ -1061,7 +1353,7 @@ private:
                             a.stepNumber = m_stepCounter++;
                             a.start = pt;
                             m_annotations.push_back(std::move(a));
-                            m_redoStack.clear();
+                            m_selectedAnnIdx = static_cast<int>(m_annotations.size()) - 1;
                             Redraw();
                             return 0;
                         }
@@ -1113,6 +1405,95 @@ private:
                 }
 
                 if (m_phase == Phase::Editing) {
+                    if (m_annDragHandle != AnnHandle::None &&
+                        m_selectedAnnIdx >= 0 && m_selectedAnnIdx < static_cast<int>(m_annotations.size())) {
+                        auto& ann = m_annotations[m_selectedAnnIdx];
+                        int dx = pt.x - m_annDragStartPt.x;
+                        int dy = pt.y - m_annDragStartPt.y;
+                        if (std::abs(dx) >= 1 || std::abs(dy) >= 1) {
+                            m_annDragMoved = true;
+                        }
+                        if (m_annDragHandle == AnnHandle::Move) {
+                            ann = m_annDragOrig;
+                            TranslateAnnotation(ann, dx, dy);
+                        } else if (ann.type == ToolType::Arrow &&
+                                   (m_annDragHandle == AnnHandle::Start || m_annDragHandle == AnnHandle::End)) {
+                            POINT clamped = {
+                                (std::max)(m_selRect.left, (std::min)(pt.x, m_selRect.right)),
+                                (std::max)(m_selRect.top,  (std::min)(pt.y, m_selRect.bottom))
+                            };
+                            POINT anchor = (m_annDragHandle == AnnHandle::Start) ? m_annDragOrig.end : m_annDragOrig.start;
+                            if (GetKeyState(VK_SHIFT) & 0x8000) {
+                                int adx = clamped.x - anchor.x;
+                                int ady = clamped.y - anchor.y;
+                                double dist = std::hypot(static_cast<double>(adx), static_cast<double>(ady));
+                                if (dist >= 1.0) {
+                                    constexpr double kStep = 3.14159265358979323846 / 4.0;
+                                    double snapped = std::round(std::atan2(static_cast<double>(ady), static_cast<double>(adx)) / kStep) * kStep;
+                                    clamped.x = anchor.x + static_cast<LONG>(std::round(std::cos(snapped) * dist));
+                                    clamped.y = anchor.y + static_cast<LONG>(std::round(std::sin(snapped) * dist));
+                                    clamped.x = (std::max)(m_selRect.left, (std::min)(clamped.x, m_selRect.right));
+                                    clamped.y = (std::max)(m_selRect.top,  (std::min)(clamped.y, m_selRect.bottom));
+                                }
+                            }
+                            if (m_annDragHandle == AnnHandle::Start) {
+                                ann.start = clamped;
+                                ann.end = anchor;
+                            } else {
+                                ann.start = anchor;
+                                ann.end = clamped;
+                            }
+                        } else if (ann.type == ToolType::Rect || ann.type == ToolType::Ellipse) {
+                            RECT r = NormalizeRect(m_annDragOrig.start, m_annDragOrig.end);
+                            bool isCorner = (m_annDragHandle == AnnHandle::TL || m_annDragHandle == AnnHandle::TR ||
+                                             m_annDragHandle == AnnHandle::BR || m_annDragHandle == AnnHandle::BL);
+                            if (isCorner && (GetKeyState(VK_SHIFT) & 0x8000)) {
+                                POINT anchor = {
+                                    (m_annDragHandle == AnnHandle::TL || m_annDragHandle == AnnHandle::BL) ? r.right : r.left,
+                                    (m_annDragHandle == AnnHandle::TL || m_annDragHandle == AnnHandle::TR) ? r.bottom : r.top
+                                };
+                                POINT clamped = {
+                                    (std::max)(m_selRect.left, (std::min)(pt.x, m_selRect.right)),
+                                    (std::max)(m_selRect.top,  (std::min)(pt.y, m_selRect.bottom))
+                                };
+                                int adx = clamped.x - anchor.x;
+                                int ady = clamped.y - anchor.y;
+                                int maxX = (adx >= 0) ? (m_selRect.right - anchor.x) : (anchor.x - m_selRect.left);
+                                int maxY = (ady >= 0) ? (m_selRect.bottom - anchor.y) : (anchor.y - m_selRect.top);
+                                int side = (std::min)((std::max)(std::abs(adx), std::abs(ady)), (std::min)(maxX, maxY));
+                                POINT endPt = {
+                                    anchor.x + (adx >= 0 ? side : -side),
+                                    anchor.y + (ady >= 0 ? side : -side)
+                                };
+                                RECT nr = NormalizeRect(anchor, endPt);
+                                if (RectWidth(nr) >= 4 && RectHeight(nr) >= 4) {
+                                    ann.start = { nr.left, nr.top };
+                                    ann.end = { nr.right, nr.bottom };
+                                }
+                            } else {
+                                if (m_annDragHandle == AnnHandle::TL || m_annDragHandle == AnnHandle::L || m_annDragHandle == AnnHandle::BL)
+                                    r.left += dx;
+                                if (m_annDragHandle == AnnHandle::TR || m_annDragHandle == AnnHandle::R || m_annDragHandle == AnnHandle::BR)
+                                    r.right += dx;
+                                if (m_annDragHandle == AnnHandle::TL || m_annDragHandle == AnnHandle::T || m_annDragHandle == AnnHandle::TR)
+                                    r.top += dy;
+                                if (m_annDragHandle == AnnHandle::BL || m_annDragHandle == AnnHandle::B || m_annDragHandle == AnnHandle::BR)
+                                    r.bottom += dy;
+                                RECT nr = NormalizeRect({ r.left, r.top }, { r.right, r.bottom });
+                                nr.left   = (std::max)(m_selRect.left,   nr.left);
+                                nr.top    = (std::max)(m_selRect.top,    nr.top);
+                                nr.right  = (std::min)(m_selRect.right,  nr.right);
+                                nr.bottom = (std::min)(m_selRect.bottom, nr.bottom);
+                                if (RectWidth(nr) >= 4 && RectHeight(nr) >= 4) {
+                                    ann.start = { nr.left, nr.top };
+                                    ann.end = { nr.right, nr.bottom };
+                                }
+                            }
+                        }
+                        Redraw();
+                        return 0;
+                    }
+
                     if (m_dragMode != DragMode::None) {
                         int dx = pt.x - m_dragStartPt.x;
                         int dy = pt.y - m_dragStartPt.y;
@@ -1186,11 +1567,15 @@ private:
                         return 0;
                     }
 
-                    // 更新工具栏按钮悬停高亮
+                    // 更新工具栏按钮与标注悬停高亮
                     int prevBtn = m_hoverBtnIdx, prevCol = m_hoverColorIdx, prevSz = m_hoverSizeIdx;
+                    int prevHoverAnn = m_hoverAnnIdx;
+                    AnnHandle prevHoverHandle = m_hoverAnnHandle;
                     m_hoverBtnIdx = -1;
                     m_hoverColorIdx = -1;
                     m_hoverSizeIdx = -1;
+                    m_hoverAnnIdx = -1;
+                    m_hoverAnnHandle = AnnHandle::None;
                     if (PointInRect(pt, m_toolbarRect)) {
                         for (int i = 0; i < static_cast<int>(m_toolbarBtns.size()); ++i) {
                             if (PointInRect(pt, m_toolbarBtns[i].rect)) {
@@ -1205,8 +1590,16 @@ private:
                         for (int i = 0; i < static_cast<int>(m_colorRects.size()); ++i) {
                             if (PointInRect(pt, m_colorRects[i])) { m_hoverColorIdx = i; break; }
                         }
+                    } else if (!m_textEdit) {
+                        if (m_selectedAnnIdx >= 0 && m_selectedAnnIdx < static_cast<int>(m_annotations.size())) {
+                            m_hoverAnnHandle = HitTestAnnotationHandle(m_annotations[m_selectedAnnIdx], pt, m_scale);
+                        }
+                        if (m_hoverAnnHandle == AnnHandle::None && HitTestSelectionBorder(pt) == DragMode::None) {
+                            m_hoverAnnIdx = HitTestAnyAnnotation(pt);
+                        }
                     }
-                    if (prevBtn != m_hoverBtnIdx || prevCol != m_hoverColorIdx || prevSz != m_hoverSizeIdx) {
+                    if (prevBtn != m_hoverBtnIdx || prevCol != m_hoverColorIdx || prevSz != m_hoverSizeIdx ||
+                        prevHoverAnn != m_hoverAnnIdx || prevHoverHandle != m_hoverAnnHandle) {
                         Redraw();
                     }
                 }
@@ -1255,6 +1648,20 @@ private:
                     return 0;
                 }
 
+                if (m_annDragHandle != AnnHandle::None) {
+                    ReleaseCapture();
+                    if (m_annDragMoved && m_selectedAnnIdx >= 0 &&
+                        m_selectedAnnIdx < static_cast<int>(m_annotations.size())) {
+                        std::swap(m_annotations[m_selectedAnnIdx], m_annDragOrig);
+                        PushCurrentToUndo();
+                        std::swap(m_annotations[m_selectedAnnIdx], m_annDragOrig);
+                    }
+                    m_annDragHandle = AnnHandle::None;
+                    m_annDragMoved = false;
+                    Redraw();
+                    return 0;
+                }
+
                 if (m_dragMode != DragMode::None) {
                     ReleaseCapture();
                     m_dragMode = DragMode::None;
@@ -1275,8 +1682,14 @@ private:
                                  std::abs(m_currentDraw.end.y - m_currentDraw.start.y) >= 3);
                     }
                     if (valid) {
+                        ToolType drawnType = m_currentDraw.type;
+                        PushCurrentToUndo();
                         m_annotations.push_back(std::move(m_currentDraw));
-                        m_redoStack.clear();
+                        if (drawnType == ToolType::Rect || drawnType == ToolType::Ellipse || drawnType == ToolType::Arrow) {
+                            m_selectedAnnIdx = static_cast<int>(m_annotations.size()) - 1;
+                        } else {
+                            m_selectedAnnIdx = -1;
+                        }
                     }
                     Redraw();
                     return 0;
@@ -1286,11 +1699,24 @@ private:
 
             case WM_LBUTTONDBLCLK: {
                 POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
-                if (m_phase == Phase::Editing && m_tool == ToolType::None && !m_textEdit &&
-                    PointInRect(pt, m_selRect) &&
+                if (m_phase == Phase::Editing && !m_textEdit &&
                     !PointInRect(pt, m_toolbarRect) && !PointInRect(pt, m_subBarRect)) {
-                    ActionCopyAndFinish();
-                    return 0;
+                    // 双击已有文字标注：重新进入编辑态修改文字
+                    int hitAnn = HitTestAnyAnnotation(pt);
+                    if (hitAnn >= 0) {
+                        if (m_annotations[hitAnn].type == ToolType::Text) {
+                            m_selectedAnnIdx = hitAnn;
+                            BeginTextEdit(pt, hitAnn);
+                            Redraw();
+                            return 0;
+                        }
+                        // 双击在其他标注上不误触发完成截图
+                        return HandleMessage(WM_LBUTTONDOWN, wParam, lParam);
+                    }
+                    if (m_tool == ToolType::None && PointInRect(pt, m_selRect)) {
+                        ActionCopyAndFinish();
+                        return 0;
+                    }
                 }
                 // 使用标注工具（如序号标记）或连点工具栏按钮时，按普通左键按下处理，不误触发双击完成退出
                 return HandleMessage(WM_LBUTTONDOWN, wParam, lParam);
@@ -1320,8 +1746,15 @@ private:
                     m_phase = Phase::Hovering;
                     m_tool = ToolType::None;
                     m_annotations.clear();
+                    m_undoStack.clear();
                     m_redoStack.clear();
                     m_stepCounter = 1;
+                    m_selectedAnnIdx = -1;
+                    m_hoverAnnIdx = -1;
+                    m_hoverAnnHandle = AnnHandle::None;
+                    m_annDragHandle = AnnHandle::None;
+                    m_annDragMoved = false;
+                    m_annDragOrig = {};
                     m_pressedToolbarBtn = -1;
                     UpdateHoverWindow(m_cursorLocal);
                     Redraw();
@@ -1401,16 +1834,26 @@ private:
                     ActionStartScrollCapture();
                     return 0;
                 }
-                // 方向键微调选区位置
+                if ((wParam == VK_DELETE || wParam == VK_BACK) &&
+                    m_phase == Phase::Editing && !m_textEdit && m_selectedAnnIdx >= 0) {
+                    ActionDeleteSelectedAnnotation();
+                    return 0;
+                }
+                // 方向键微调：有选中标注时微调标注位置，否则微调选区位置
                 if (m_phase == Phase::Editing && !m_textEdit &&
                     (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_UP || wParam == VK_DOWN)) {
                     int step = shift ? 10 : 1;
                     int dx = (wParam == VK_LEFT) ? -step : (wParam == VK_RIGHT ? step : 0);
                     int dy = (wParam == VK_UP) ? -step : (wParam == VK_DOWN ? step : 0);
-                    int w = RectWidth(m_selRect), h = RectHeight(m_selRect);
-                    int nl = (std::max)(0, (std::min)(static_cast<int>(m_selRect.left + dx), m_screen.vw - w));
-                    int nt = (std::max)(0, (std::min)(static_cast<int>(m_selRect.top + dy), m_screen.vh - h));
-                    m_selRect = { nl, nt, nl + w, nt + h };
+                    if (m_selectedAnnIdx >= 0 && m_selectedAnnIdx < static_cast<int>(m_annotations.size())) {
+                        PushCurrentToUndo();
+                        TranslateAnnotation(m_annotations[m_selectedAnnIdx], dx, dy);
+                    } else {
+                        int w = RectWidth(m_selRect), h = RectHeight(m_selRect);
+                        int nl = (std::max)(0, (std::min)(static_cast<int>(m_selRect.left + dx), m_screen.vw - w));
+                        int nt = (std::max)(0, (std::min)(static_cast<int>(m_selRect.top + dy), m_screen.vh - h));
+                        m_selRect = { nl, nt, nl + w, nt + h };
+                    }
                     Redraw();
                     return 0;
                 }
@@ -1475,7 +1918,17 @@ private:
     bool m_isDrawing = false;
     Annotation m_currentDraw;
     std::vector<Annotation> m_annotations;
-    std::vector<Annotation> m_redoStack;
+    std::vector<HistoryState> m_undoStack;
+    std::vector<HistoryState> m_redoStack;
+
+    int m_selectedAnnIdx = -1;
+    int m_hoverAnnIdx = -1;
+    AnnHandle m_hoverAnnHandle = AnnHandle::None;
+    AnnHandle m_annDragHandle = AnnHandle::None;
+    POINT m_annDragStartPt = {};
+    Annotation m_annDragOrig;
+    bool m_annDragMoved = false;
+    int m_editingTextAnnIdx = -1;
 
     RECT m_toolbarRect = {};
     RECT m_subBarRect = {};

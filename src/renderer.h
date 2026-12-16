@@ -241,6 +241,304 @@ inline std::unique_ptr<Gdiplus::Bitmap> RenderFinalBitmap(
 }
 
 // ============================================================
+// 标注二次编辑：几何边界、命中检测、手柄与平移
+// ============================================================
+enum class AnnHandle {
+    None = 0,
+    Move,
+    Start,
+    End,
+    TL, T, TR, R, BR, B, BL, L
+};
+
+inline float PointToSegmentDistSq(POINT p, POINT a, POINT b) {
+    float vx = static_cast<float>(b.x - a.x);
+    float vy = static_cast<float>(b.y - a.y);
+    float wx = static_cast<float>(p.x - a.x);
+    float wy = static_cast<float>(p.y - a.y);
+    float lenSq = vx * vx + vy * vy;
+    if (lenSq < 1e-4f) {
+        return wx * wx + wy * wy;
+    }
+    float t = (wx * vx + wy * vy) / lenSq;
+    if (t < 0.0f) t = 0.0f;
+    else if (t > 1.0f) t = 1.0f;
+    float px = static_cast<float>(a.x) + t * vx - static_cast<float>(p.x);
+    float py = static_cast<float>(a.y) + t * vy - static_cast<float>(p.y);
+    return px * px + py * py;
+}
+
+inline RECT MeasureTextAnnotationRect(const Annotation& a, Gdiplus::Graphics* existingG = nullptr) {
+    if (a.text.empty()) {
+        return { a.start.x, a.start.y, a.start.x, a.start.y };
+    }
+    Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
+    Gdiplus::Font font(ff.IsAvailable() ? &ff : Gdiplus::FontFamily::GenericSansSerif(),
+                       static_cast<Gdiplus::REAL>((std::max)(8, a.fontSize)),
+                       Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::RectF bounds(0, 0, 0, 0);
+    if (existingG) {
+        existingG->MeasureString(a.text.c_str(), -1, &font, Gdiplus::PointF(0, 0), &bounds);
+    } else {
+        Gdiplus::Bitmap probe(1, 1, PixelFormat32bppARGB);
+        Gdiplus::Graphics pg(&probe);
+        pg.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        pg.MeasureString(a.text.c_str(), -1, &font, Gdiplus::PointF(0, 0), &bounds);
+    }
+    int w = (std::max)(16, static_cast<int>(std::ceil(bounds.Width)));
+    int h = (std::max)((std::max)(16, a.fontSize), static_cast<int>(std::ceil(bounds.Height)));
+    return { a.start.x, a.start.y, a.start.x + w, a.start.y + h };
+}
+
+inline RECT GetAnnotationBounds(const Annotation& a, Gdiplus::Graphics* existingG = nullptr) {
+    switch (a.type) {
+        case ToolType::Rect:
+        case ToolType::Ellipse:
+        case ToolType::Arrow:
+            return NormalizeRect(a.start, a.end);
+        case ToolType::Step: {
+            int rad = a.strokeWidth * 2 + 10;
+            return { a.start.x - rad, a.start.y - rad, a.start.x + rad, a.start.y + rad };
+        }
+        case ToolType::Text:
+            return MeasureTextAnnotationRect(a, existingG);
+        case ToolType::Pen:
+        case ToolType::Highlight:
+        case ToolType::Mosaic: {
+            if (a.points.empty()) return { a.start.x, a.start.y, a.start.x, a.start.y };
+            LONG minX = a.points[0].x, maxX = a.points[0].x;
+            LONG minY = a.points[0].y, maxY = a.points[0].y;
+            for (const auto& pt : a.points) {
+                if (pt.x < minX) minX = pt.x;
+                if (pt.x > maxX) maxX = pt.x;
+                if (pt.y < minY) minY = pt.y;
+                if (pt.y > maxY) maxY = pt.y;
+            }
+            int pad = 0;
+            if (a.type == ToolType::Highlight) {
+                pad = (a.strokeWidth * 3 + 6) / 2;
+            } else if (a.type == ToolType::Mosaic) {
+                pad = (std::max)(6, a.strokeWidth) * 3 / 2;
+            } else {
+                pad = (std::max)(2, a.strokeWidth / 2);
+            }
+            return { minX - pad, minY - pad, maxX + pad, maxY + pad };
+        }
+        default:
+            return { 0, 0, 0, 0 };
+    }
+}
+
+inline void GetAnnotationHandles(const Annotation& a, std::vector<std::pair<AnnHandle, POINT>>& out) {
+    out.clear();
+    if (a.type == ToolType::Arrow) {
+        out.push_back({ AnnHandle::Start, a.start });
+        out.push_back({ AnnHandle::End, a.end });
+    } else if (a.type == ToolType::Rect || a.type == ToolType::Ellipse) {
+        RECT r = NormalizeRect(a.start, a.end);
+        int l = r.left, t = r.top, ri = r.right, b = r.bottom;
+        int mx = (l + ri) / 2, my = (t + b) / 2;
+        out.push_back({ AnnHandle::TL, { l, t } });
+        out.push_back({ AnnHandle::T,  { mx, t } });
+        out.push_back({ AnnHandle::TR, { ri, t } });
+        out.push_back({ AnnHandle::R,  { ri, my } });
+        out.push_back({ AnnHandle::BR, { ri, b } });
+        out.push_back({ AnnHandle::B,  { mx, b } });
+        out.push_back({ AnnHandle::BL, { l, b } });
+        out.push_back({ AnnHandle::L,  { l, my } });
+    }
+}
+
+inline AnnHandle HitTestAnnotationHandle(const Annotation& a, POINT pt, float scale) {
+    std::vector<std::pair<AnnHandle, POINT>> handles;
+    GetAnnotationHandles(a, handles);
+    if (handles.empty()) return AnnHandle::None;
+    int tol = (std::max)(7, static_cast<int>(std::lround(7.5f * scale)));
+    for (const auto& kv : handles) {
+        if (std::abs(pt.x - kv.second.x) <= tol && std::abs(pt.y - kv.second.y) <= tol) {
+            return kv.first;
+        }
+    }
+    return AnnHandle::None;
+}
+
+inline bool HitTestAnnotationBody(const Annotation& a, POINT pt, float scale) {
+    switch (a.type) {
+        case ToolType::Rect: {
+            RECT r = NormalizeRect(a.start, a.end);
+            int tol = (std::max)(static_cast<int>(std::lround(6.0f * scale)), a.strokeWidth / 2 + 4);
+            RECT outer = { r.left - tol, r.top - tol, r.right + tol, r.bottom + tol };
+            if (!PointInRect(pt, outer)) return false;
+            if (RectWidth(r) <= tol * 2 || RectHeight(r) <= tol * 2) return true;
+            RECT inner = { r.left + tol, r.top + tol, r.right - tol, r.bottom - tol };
+            return !PointInRect(pt, inner);
+        }
+        case ToolType::Ellipse: {
+            RECT r = NormalizeRect(a.start, a.end);
+            float tol = (std::max)(6.0f * scale, a.strokeWidth * 0.5f + 4.0f);
+            float rx = RectWidth(r) * 0.5f;
+            float ry = RectHeight(r) * 0.5f;
+            float cx = (r.left + r.right) * 0.5f;
+            float cy = (r.top + r.bottom) * 0.5f;
+            float dx = static_cast<float>(pt.x) - cx;
+            float dy = static_cast<float>(pt.y) - cy;
+            if (rx < 1.0f || ry < 1.0f) {
+                return PointToSegmentDistSq(pt, { r.left, r.top }, { r.right, r.bottom }) <= tol * tol;
+            }
+            float ox = rx + tol, oy = ry + tol;
+            float outVal = (dx * dx) / (ox * ox) + (dy * dy) / (oy * oy);
+            if (outVal > 1.0f) return false;
+            if (rx <= tol || ry <= tol) return true;
+            float ix = rx - tol, iy = ry - tol;
+            float inVal = (dx * dx) / (ix * ix) + (dy * dy) / (iy * iy);
+            return inVal >= 1.0f;
+        }
+        case ToolType::Arrow: {
+            float dx = static_cast<float>(a.end.x - a.start.x);
+            float dy = static_cast<float>(a.end.y - a.start.y);
+            float len = std::sqrt(dx * dx + dy * dy);
+            float shaftTol = (std::max)(7.0f * scale, static_cast<float>(a.strokeWidth) * 1.2f + 4.0f);
+            if (PointToSegmentDistSq(pt, a.start, a.end) <= shaftTol * shaftTol) {
+                return true;
+            }
+            if (len >= 3.0f) {
+                float headLen = (std::min)(len * 0.55f, static_cast<float>(a.strokeWidth) * 3.8f + 9.0f);
+                float headHalfW = headLen * 0.44f;
+                float ux = dx / len, uy = dy / len;
+                POINT headBase = {
+                    static_cast<LONG>(std::lround(a.end.x - ux * headLen * 0.65f)),
+                    static_cast<LONG>(std::lround(a.end.y - uy * headLen * 0.65f))
+                };
+                float headTol = headHalfW + 4.0f * scale;
+                if (PointToSegmentDistSq(pt, headBase, a.end) <= headTol * headTol) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case ToolType::Step: {
+            float radius = static_cast<float>(a.strokeWidth * 2 + 10) + 3.0f * scale;
+            float dx = static_cast<float>(pt.x - a.start.x);
+            float dy = static_cast<float>(pt.y - a.start.y);
+            return (dx * dx + dy * dy) <= radius * radius;
+        }
+        case ToolType::Text: {
+            if (a.text.empty()) return false;
+            RECT r = MeasureTextAnnotationRect(a);
+            int pad = (std::max)(4, static_cast<int>(std::lround(4.0f * scale)));
+            RECT hit = { r.left - pad, r.top - pad, r.right + pad, r.bottom + pad };
+            return PointInRect(pt, hit);
+        }
+        case ToolType::Pen:
+        case ToolType::Highlight:
+        case ToolType::Mosaic: {
+            if (a.points.empty()) return false;
+            float tol = 0.0f;
+            if (a.type == ToolType::Highlight) {
+                float w = static_cast<float>(a.strokeWidth * 3 + 6);
+                tol = (std::max)(8.0f * scale, w * 0.5f + 4.0f * scale);
+            } else if (a.type == ToolType::Mosaic) {
+                tol = static_cast<float>((std::max)(6, a.strokeWidth)) * 1.5f;
+            } else {
+                tol = (std::max)(6.0f * scale, a.strokeWidth * 0.5f + 4.0f * scale);
+            }
+            float tolSq = tol * tol;
+            if (a.points.size() == 1) {
+                float dx = static_cast<float>(pt.x - a.points[0].x);
+                float dy = static_cast<float>(pt.y - a.points[0].y);
+                return (dx * dx + dy * dy) <= tolSq;
+            }
+            for (size_t i = 0; i + 1 < a.points.size(); ++i) {
+                if (PointToSegmentDistSq(pt, a.points[i], a.points[i + 1]) <= tolSq) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
+inline void TranslateAnnotation(Annotation& a, int dx, int dy) {
+    a.start.x += dx;
+    a.start.y += dy;
+    a.end.x += dx;
+    a.end.y += dy;
+    for (auto& pt : a.points) {
+        pt.x += dx;
+        pt.y += dy;
+    }
+}
+
+inline void DrawAnnotationSelection(Gdiplus::Graphics& g, const Annotation& a, bool isSelected, float scale) {
+    Gdiplus::Color accent = isSelected
+        ? Gdiplus::Color(255, 34, 158, 255)
+        : Gdiplus::Color(185, 56, 189, 248);
+
+    if (a.type == ToolType::Step) {
+        float rad = static_cast<float>(a.strokeWidth * 2 + 10) + 3.5f * scale;
+        float cx = static_cast<float>(a.start.x);
+        float cy = static_cast<float>(a.start.y);
+        Gdiplus::Pen ringPen(accent, (isSelected ? 2.2f : 1.6f) * scale);
+        if (!isSelected) ringPen.SetDashStyle(Gdiplus::DashStyleDash);
+        g.DrawEllipse(&ringPen, cx - rad, cy - rad, rad * 2.0f, rad * 2.0f);
+        return;
+    }
+
+    if (a.type == ToolType::Arrow) {
+        Gdiplus::Pen guidePen(Gdiplus::Color(isSelected ? 210 : 140, 255, 255, 255), 1.2f * scale);
+        guidePen.SetDashStyle(Gdiplus::DashStyleDash);
+        g.DrawLine(&guidePen,
+                   static_cast<float>(a.start.x), static_cast<float>(a.start.y),
+                   static_cast<float>(a.end.x), static_cast<float>(a.end.y));
+        if (isSelected) {
+            float hr = 4.8f * scale;
+            Gdiplus::SolidBrush hFill(Gdiplus::Color(255, 255, 255, 255));
+            Gdiplus::Pen hBorder(accent, 2.0f * scale);
+            POINT pts[2] = { a.start, a.end };
+            for (const auto& hp : pts) {
+                g.FillEllipse(&hFill, hp.x - hr, hp.y - hr, hr * 2.0f, hr * 2.0f);
+                g.DrawEllipse(&hBorder, hp.x - hr, hp.y - hr, hr * 2.0f, hr * 2.0f);
+            }
+        } else {
+            float hr = 3.5f * scale;
+            Gdiplus::Pen hBorder(accent, 1.5f * scale);
+            g.DrawEllipse(&hBorder, a.start.x - hr, a.start.y - hr, hr * 2.0f, hr * 2.0f);
+            g.DrawEllipse(&hBorder, a.end.x - hr, a.end.y - hr, hr * 2.0f, hr * 2.0f);
+        }
+        return;
+    }
+
+    RECT r = GetAnnotationBounds(a, &g);
+    float pad = (a.type == ToolType::Rect || a.type == ToolType::Ellipse)
+        ? 0.0f
+        : 3.0f * scale;
+    float x = static_cast<float>(r.left) - pad;
+    float y = static_cast<float>(r.top) - pad;
+    float w = static_cast<float>(RectWidth(r)) + pad * 2.0f;
+    float h = static_cast<float>(RectHeight(r)) + pad * 2.0f;
+
+    Gdiplus::Pen boxPen(accent, (isSelected ? 1.5f : 1.2f) * scale);
+    boxPen.SetDashStyle(Gdiplus::DashStyleDash);
+    g.DrawRectangle(&boxPen, x, y, w, h);
+
+    if (isSelected) {
+        std::vector<std::pair<AnnHandle, POINT>> handles;
+        GetAnnotationHandles(a, handles);
+        if (!handles.empty()) {
+            float hr = 4.2f * scale;
+            Gdiplus::SolidBrush hFill(Gdiplus::Color(255, 255, 255, 255));
+            Gdiplus::Pen hBorder(accent, 1.8f * scale);
+            for (const auto& kv : handles) {
+                g.FillEllipse(&hFill, kv.second.x - hr, kv.second.y - hr, hr * 2.0f, hr * 2.0f);
+                g.DrawEllipse(&hBorder, kv.second.x - hr, kv.second.y - hr, hr * 2.0f, hr * 2.0f);
+            }
+        }
+    }
+}
+
+// ============================================================
 // 圆角矩形路径辅助
 // ============================================================
 inline void AddRoundedRectPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
