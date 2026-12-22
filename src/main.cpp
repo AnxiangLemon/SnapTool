@@ -904,8 +904,27 @@ int RunSelfTest(HINSTANCE hInst) {
     anns.push_back(aHi);
 
     snap::Annotation aMos;
-    aMos.type = snap::ToolType::Mosaic; aMos.strokeWidth = 12; aMos.points = { { 240, 160 }, { 340, 200 } };
+    aMos.type = snap::ToolType::Mosaic; aMos.mosaicMode = snap::MosaicMode::Brush;
+    aMos.strokeWidth = 12; aMos.points = { { 240, 160 }, { 340, 200 } };
     anns.push_back(aMos);
+
+    snap::Annotation aMosRect;
+    aMosRect.type = snap::ToolType::Mosaic; aMosRect.mosaicMode = snap::MosaicMode::Rect;
+    aMosRect.mosaicStyle = snap::MosaicStyle::Pixelate;
+    aMosRect.strokeWidth = 14; aMosRect.start = { 20, 135 }; aMosRect.end = { 130, 185 };
+    anns.push_back(aMosRect);
+
+    snap::Annotation aBlurRect;
+    aBlurRect.type = snap::ToolType::Mosaic; aBlurRect.mosaicMode = snap::MosaicMode::Rect;
+    aBlurRect.mosaicStyle = snap::MosaicStyle::Blur;
+    aBlurRect.strokeWidth = 14; aBlurRect.start = { 150, 135 }; aBlurRect.end = { 230, 185 };
+    anns.push_back(aBlurRect);
+
+    snap::Annotation aBlurBrush;
+    aBlurBrush.type = snap::ToolType::Mosaic; aBlurBrush.mosaicMode = snap::MosaicMode::Brush;
+    aBlurBrush.mosaicStyle = snap::MosaicStyle::Blur;
+    aBlurBrush.strokeWidth = 8; aBlurBrush.points = { { 250, 100 }, { 330, 130 } };
+    anns.push_back(aBlurBrush);
 
     snap::Annotation aStep;
     aStep.type = snap::ToolType::Step; aStep.stepNumber = 1; aStep.start = { 60, 60 };
@@ -1397,6 +1416,57 @@ int RunSelfTest(HINSTANCE hInst) {
         txtAnn.text = L"测试标注文字";
         if (!snap::HitTestAnnotationBody(txtAnn, { 220, 210 }, 1.0f)) return 104;
         if (snap::HitTestAnnotationBody(txtAnn, { 100, 100 }, 1.0f)) return 105;
+
+        // 矩形马赛克：命中内部区域、不命中外部、命中角点手柄、平移生效
+        snap::Annotation mosRectAnn;
+        mosRectAnn.type = snap::ToolType::Mosaic;
+        mosRectAnn.mosaicMode = snap::MosaicMode::Rect;
+        mosRectAnn.strokeWidth = 14;
+        mosRectAnn.start = { 80, 90 };
+        mosRectAnn.end = { 220, 170 };
+        if (!snap::HitTestAnnotationBody(mosRectAnn, { 150, 130 }, 1.0f)) return 106;
+        if (snap::HitTestAnnotationBody(mosRectAnn, { 30, 30 }, 1.0f)) return 107;
+        if (snap::HitTestAnnotationHandle(mosRectAnn, { 80, 90 }, 1.0f) != snap::AnnHandle::TL) return 108;
+        if (snap::HitTestAnnotationHandle(mosRectAnn, { 220, 170 }, 1.0f) != snap::AnnHandle::BR) return 109;
+        snap::TranslateAnnotation(mosRectAnn, 15, -10);
+        if (mosRectAnn.start.x != 95 || mosRectAnn.start.y != 80 || mosRectAnn.end.x != 235 || mosRectAnn.end.y != 160) return 110;
+    }
+
+    // 回归测试 10：高斯模糊渲染（矩形模糊与涂抹模糊的平滑过渡及边界隔离）
+    {
+        const int W = 120, H = 80;
+        std::vector<uint32_t> img(static_cast<size_t>(W) * H, 0xFF000000u);
+        for (int y = 0; y < H; ++y) {
+            for (int x = W / 2; x < W; ++x) {
+                img[static_cast<size_t>(y) * W + x] = 0xFFFFFFFFu;
+            }
+        }
+        snap::ScreenCaptureData fakeScreen;
+        fakeScreen.vw = W;
+        fakeScreen.vh = H;
+        fakeScreen.pixels = img.data();
+
+        snap::Annotation blurRect;
+        blurRect.type = snap::ToolType::Mosaic;
+        blurRect.mosaicMode = snap::MosaicMode::Rect;
+        blurRect.mosaicStyle = snap::MosaicStyle::Blur;
+        blurRect.strokeWidth = 14;
+        blurRect.start = { 20, 15 };
+        blurRect.end = { 100, 65 };
+
+        RECT fullSel = { 0, 0, W, H };
+        auto resBmp = snap::RenderFinalBitmap(fakeScreen, fullSel, { blurRect });
+        fakeScreen.pixels = nullptr; // 解除指向局部 vector 的借用指针
+        if (!resBmp) return 111;
+
+        Gdiplus::Color edgeCol, outLeftCol, outRightCol;
+        if (resBmp->GetPixel(W / 2, 40, &edgeCol) != Gdiplus::Ok) return 112;
+        if (resBmp->GetPixel(5, 40, &outLeftCol) != Gdiplus::Ok) return 113;
+        if (resBmp->GetPixel(W - 5, 40, &outRightCol) != Gdiplus::Ok) return 114;
+
+        // 黑白交界处经高斯模糊应过渡到中间灰阶，且模糊框外部像素完全不受影响
+        if (edgeCol.GetR() < 60 || edgeCol.GetR() > 200) return 115;
+        if (outLeftCol.GetR() != 0 || outRightCol.GetR() != 255) return 116;
     }
 
     return 0;

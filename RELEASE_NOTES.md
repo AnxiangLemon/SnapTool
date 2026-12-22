@@ -1,38 +1,28 @@
-## Interactive Annotation Editing (WeChat-Style Move & Resize) ✨
+## Enhanced Privacy Redaction: Rectangle Mosaic & Gaussian Blur ✨
 
-This release builds on [v1.2.2](https://github.com/AnxiangLemon/SnapTool/releases/tag/v1.2.2) to introduce **full post-draw annotation editing**—no more locked shapes or misplaced step badges!
+This release builds on [v1.3.0](https://github.com/AnxiangLemon/SnapTool/releases/tag/v1.3.0) to upgrade the privacy redaction tool with **Rectangle Region Selection** and **Gaussian Blur**, while keeping the single-file executable lightweight (~400 KB) and zero-dependency.
 
 ### Highlights
 
-- 🖱️ **Hover, Select & Drag Any Annotation**: Hovering over any existing annotation (Rect, Ellipse, Arrow, Step 1/2/3, Pen, Highlight, Mosaic, Text) automatically switches to a move cursor—click and drag immediately to reposition, even while a drawing tool is active.
-- 📐 **Resize Handles & Endpoint Adjustment**:
-  - **Arrows**: Drag start or end control handles to freely adjust length and direction (`Shift` snaps to 45° angles).
-  - **Rectangles & Ellipses**: Hit-testing targets only the border (so you can still place step badges or annotations inside), with 8 resize handles when selected (`Shift` locks 1:1 aspect ratio on corners).
-  - **Step Badges, Freehand & Mosaic**: Drag directly to reposition; moving a Mosaic stroke dynamically re-samples pixels at its new position.
-- ✏️ **Double-Click Text Re-Editing**: Double-click any existing text annotation to edit its content, color, or font size in place.
-- 🎨 **Live Property Bar & Keyboard Controls**:
-  - Change color or stroke/font size of the selected annotation directly from the floating property bar.
-  - Press **Arrow keys** to nudge the selected annotation by `1px` (`Shift + Arrow` for `10px`), or press `Delete` / `Backspace` to remove it (step numbering automatically adjusts).
-- ↩️ **Full Snapshot Undo/Redo**: Upgraded Undo/Redo (`Ctrl+Z` / `Ctrl+Y`) to state snapshots so moves, resizes, style changes, text edits, and deletions are all cleanly reversible, with complete heap cleanup on close.
-- 🧪 **Regression Tests**: Added `--selftest` unit tests covering hit-testing, handle detection, and translation across all annotation types.
+- 🟦 **Rectangle Region Redaction**: Switch between **Freehand Brush** and **Rectangle Region** directly in the Mosaic secondary property bar. Drag to cleanly redact blocks of text, keys, phone numbers, or chat messages with pixel-accurate edges (hold `Shift` for a 1:1 square).
+- 💧 **Native Gaussian Blur**: Added a pure C++, zero-dependency **3-Pass O(1) Sliding-Window Gaussian Blur** engine (with padded sampling to eliminate edge seams and automatic 2× bilinear downsampling for smooth 60fps dragging on large/4K regions). Works seamlessly with both **Freehand Brush** (anti-aliased round `TextureBrush` strokes) and **Rectangle Region**.
+- 🔄 **Live Style Switching & Full Editing**:
+  - Select any existing mosaic/blur annotation and click the **Pixelate / Blur** toggle in the property bar to switch styles in place with full Undo/Redo support.
+  - Rectangle redactions support click-inside dragging, 8-handle resizing (`Shift` locks square), 3 strength levels, arrow-key nudging, and `Delete`/`Backspace` removal.
+- 🧪 **Regression Tests**: Added `--selftest` cases covering rectangle mosaic, rectangle/brush Gaussian blur rendering, hit-testing, handle resizing, and smooth edge-transition verification.
 
 ---
 
 ## 更新说明（简体中文）✨
 
-本版本基于 [v1.2.2](https://github.com/AnxiangLemon/SnapTool/releases/tag/v1.2.2) 推出，重点解决「标注画完后位置固定、偏移难以调整」的痛点，新增**微信截图风格的标注二次编辑能力**：
+本版本基于 [v1.3.0](https://github.com/AnxiangLemon/SnapTool/releases/tag/v1.3.0) 推出，重点升级截图隐私打码能力（回应 [#1](https://github.com/AnxiangLemon/SnapTool/issues/1)），在保持单文件约 400 KB、零外部依赖与主工具栏极简布局的前提下，新增**矩形框选打码**与**高斯模糊**：
 
-- 🖱️ **悬停即选中、按下即拖动**：鼠标移到任意已绘制标注（矩形、椭圆、箭头、序号标记 1/2/3、画笔、荧光笔、马赛克、文字）上时，光标自动切换为移动手势并显示高亮提示，按下即可直接拖动调整位置（即使当前仍处于标注工具态也无需切换）。
-- 📐 **控制手柄拉动与端点微调**：
-  - **箭头**：选中后两端显示控制圆点，可随时拉动起点或终点调整指向与长度（按住 `Shift` 支持 45° 吸附）。
-  - **矩形 / 椭圆**：精准命中边框轮廓（框内空白处点击不会误选，方便继续在框内打序号或画标注），选中后支持 8 个手柄自由缩放（拉四角按住 `Shift` 保持正方形/正圆）。
-  - **序号标记 / 画笔 / 荧光笔 / 马赛克**：可直接整体拖动（马赛克移动后自动对新位置实时重新采样打码）。
-- ✏️ **双击文字原地重编辑**：双击已有文字标注即可重新打开输入框修改内容、字号和颜色。
-- 🎨 **属性栏实时改色改粗细 & 键盘微调**：
-  - 选中标注后可直接通过二级属性栏实时修改颜色和粗细/字号。
-  - 选中状态下支持 **方向键** `1px` 微调（`Shift + 方向键` 移动 `10px`），按 `Delete` / `Backspace` 删除选中标注（删除序号后自动续接编号）。
-- ↩️ **完整快照式撤销/重做与内存清理**：升级撤销/重做（`Ctrl+Z` / `Ctrl+Y`）为完整状态快照栈，移动、缩放、改色、改字、删除全部可精准撤销与重做；同时优化字体句柄切换与关闭时的堆内存彻底释放，无内存与 GDI 泄露。
-- 🧪 **新增回归自测**：在 `--selftest` 中补充矩形、椭圆、箭头、序号、画笔、文字的命中检测、手柄检测与平移单元测试。
+- 🟦 **新增「矩形框选」打码形态**：点击「马赛克 / 高斯模糊」工具后，可在二级属性栏自由切换 **涂抹区域 / 矩形框选**；拖拽拉框即可一次性整齐遮挡大段文字、手机号、密钥或聊天记录，边缘精准裁剪不溢出（按住 `Shift` 锁定 1:1 正方形）。
+- 💧 **新增「高斯模糊」效果**：纯 C++ 实现零依赖 **3-Pass O(1) 滑动窗口高斯模糊**引擎（外扩采样消除边界色差，大面积拖拽自动 2× 双线性降采样确保高分屏下流畅 60fps），同时支持 **涂抹模糊**（圆润抗锯齿笔触）与 **矩形模糊**。
+- 🔄 **原地无损切换与完整二次编辑**：
+  - 选中已绘制的打码标注后，可在二级属性栏一键实时切换 **像素马赛克 / 高斯模糊** 或 **3 档颗粒与模糊强度**，并完整接入快照撤销/重做（`Ctrl+Z` / `Ctrl+Y`）。
+  - 矩形打码画完后支持点击内部整体拖动、8 手柄自由缩放、方向键微调及 `Delete` / `Backspace` 删除。
+- 🧪 **补充回归自测**：在 `--selftest` 中新增矩形马赛克、矩形/涂抹高斯模糊渲染及黑白阶跃边缘平滑过渡与边界隔离验证。
 
 ### Full Changelog
-**Full Changelog**: https://github.com/AnxiangLemon/SnapTool/compare/v1.2.2...v1.3.0
+**Full Changelog**: https://github.com/AnxiangLemon/SnapTool/compare/v1.3.0...v1.4.0

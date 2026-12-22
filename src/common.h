@@ -27,7 +27,7 @@
 
 namespace snap {
 
-static constexpr const wchar_t* kAppVersion = L"1.3.0";
+static constexpr const wchar_t* kAppVersion = L"1.4.0";
 static constexpr const wchar_t* kRepoUrl    = L"https://github.com/AnxiangLemon/SnapTool";
 
 // 从嵌入的多尺寸 .ico 资源加载匹配当前系统 DPI 的应用图标（共享句柄，无需手动 DestroyIcon）
@@ -60,6 +60,16 @@ enum class ToolType {
     Text
 };
 
+enum class MosaicMode {
+    Brush = 0,
+    Rect
+};
+
+enum class MosaicStyle {
+    Pixelate = 0,
+    Blur
+};
+
 struct ColorPreset {
     COLORREF rgb;
     const wchar_t* name;
@@ -82,6 +92,8 @@ static constexpr int kMosaicPresets[3] = { 8, 14, 22 };
 
 struct Annotation {
     ToolType type = ToolType::None;
+    MosaicMode mosaicMode = MosaicMode::Brush;
+    MosaicStyle mosaicStyle = MosaicStyle::Pixelate;
     COLORREF color = RGB(239, 68, 68);
     int strokeWidth = 4;      // 线宽 / 马赛克块大小 / 画笔粗细
     int fontSize = 20;        // 文字字号

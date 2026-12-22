@@ -35,6 +35,349 @@ inline void DrawMosaicBlock(Gdiplus::Graphics& g, const ScreenCaptureData& scree
     g.FillRectangle(&br, x0 - ox, y0 - oy, x1 - x0, y1 - y0);
 }
 
+inline void DrawMosaicRect(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
+                           const RECT& rect, int blockSize, int ox, int oy) {
+    if (!screen.HasPixels()) return;
+    int x0 = (std::max)(0, static_cast<int>(rect.left));
+    int y0 = (std::max)(0, static_cast<int>(rect.top));
+    int x1 = (std::min)(screen.vw, static_cast<int>(rect.right));
+    int y1 = (std::min)(screen.vh, static_cast<int>(rect.bottom));
+    int w = x1 - x0;
+    int h = y1 - y0;
+    if (w <= 0 || h <= 0) return;
+
+    blockSize = (std::max)(6, blockSize);
+    Gdiplus::Bitmap tmp(w, h, PixelFormat32bppARGB);
+    if (tmp.GetLastStatus() != Gdiplus::Ok) return;
+
+    Gdiplus::Rect lockRc(0, 0, w, h);
+    Gdiplus::BitmapData bd = {};
+    if (tmp.LockBits(&lockRc, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &bd) != Gdiplus::Ok) {
+        return;
+    }
+
+    auto* dstBase = static_cast<uint8_t*>(bd.Scan0);
+    for (int by = 0; by < h; by += blockSize) {
+        int bh = (std::min)(blockSize, h - by);
+        for (int bx = 0; bx < w; bx += blockSize) {
+            int bw = (std::min)(blockSize, w - bx);
+            uint64_t sumR = 0, sumG = 0, sumB = 0;
+            uint64_t cnt = static_cast<uint64_t>(bw) * static_cast<uint64_t>(bh);
+            for (int dy = 0; dy < bh; ++dy) {
+                const uint32_t* srcRow = screen.pixels + static_cast<size_t>(y0 + by + dy) * screen.vw + (x0 + bx);
+                for (int dx = 0; dx < bw; ++dx) {
+                    uint32_t px = srcRow[dx];
+                    sumB += (px & 0xFF);
+                    sumG += ((px >> 8) & 0xFF);
+                    sumR += ((px >> 16) & 0xFF);
+                }
+            }
+            uint32_t avgPx = 0xFF000000u |
+                             (static_cast<uint32_t>(sumR / cnt) << 16) |
+                             (static_cast<uint32_t>(sumG / cnt) << 8) |
+                             static_cast<uint32_t>(sumB / cnt);
+            for (int dy = 0; dy < bh; ++dy) {
+                auto* dstRow = reinterpret_cast<uint32_t*>(dstBase + static_cast<size_t>(by + dy) * bd.Stride) + bx;
+                for (int dx = 0; dx < bw; ++dx) {
+                    dstRow[dx] = avgPx;
+                }
+            }
+        }
+    }
+    tmp.UnlockBits(&bd);
+
+    auto prevSmooth = g.GetSmoothingMode();
+    auto prevInterp = g.GetInterpolationMode();
+    g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
+    g.SetInterpolationMode(Gdiplus::InterpolationModeNearestNeighbor);
+    g.DrawImage(&tmp, x0 - ox, y0 - oy, w, h);
+    g.SetInterpolationMode(prevInterp);
+    g.SetSmoothingMode(prevSmooth);
+}
+
+// ============================================================
+// 纯 C++ 高性能高斯模糊（3-Pass O(1) 滑动窗口 Box Blur 近似）
+// ============================================================
+inline void BoxBlurHorizontal(const uint32_t* src, uint32_t* dst, int w, int h, int radius) {
+    if (w <= 0 || h <= 0 || radius <= 0) return;
+    const int win = radius * 2 + 1;
+    const uint32_t inv = ((1u << 20) + static_cast<uint32_t>(win) / 2u) / static_cast<uint32_t>(win);
+
+    for (int y = 0; y < h; ++y) {
+        const uint32_t* sRow = src + static_cast<size_t>(y) * w;
+        uint32_t* dRow = dst + static_cast<size_t>(y) * w;
+
+        uint32_t firstPx = sRow[0];
+        uint32_t lastPx = sRow[w - 1];
+        uint32_t sumR = ((firstPx >> 16) & 0xFFu) * static_cast<uint32_t>(radius + 1);
+        uint32_t sumG = ((firstPx >> 8)  & 0xFFu) * static_cast<uint32_t>(radius + 1);
+        uint32_t sumB = (firstPx         & 0xFFu) * static_cast<uint32_t>(radius + 1);
+
+        for (int i = 1; i <= radius; ++i) {
+            uint32_t px = sRow[(std::min)(i, w - 1)];
+            sumR += (px >> 16) & 0xFFu;
+            sumG += (px >> 8)  & 0xFFu;
+            sumB += px & 0xFFu;
+        }
+
+        for (int x = 0; x < w; ++x) {
+            uint32_t r = (sumR * inv) >> 20;
+            uint32_t g = (sumG * inv) >> 20;
+            uint32_t b = (sumB * inv) >> 20;
+            dRow[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+
+            int addIdx = x + radius + 1;
+            int remIdx = x - radius;
+            uint32_t addPx = (addIdx < w) ? sRow[addIdx] : lastPx;
+            uint32_t remPx = (remIdx >= 0) ? sRow[remIdx] : firstPx;
+            sumR += ((addPx >> 16) & 0xFFu) - ((remPx >> 16) & 0xFFu);
+            sumG += ((addPx >> 8)  & 0xFFu) - ((remPx >> 8)  & 0xFFu);
+            sumB += (addPx         & 0xFFu) - (remPx         & 0xFFu);
+        }
+    }
+}
+
+inline void BoxBlurVertical(const uint32_t* src, uint32_t* dst, int w, int h, int radius) {
+    if (w <= 0 || h <= 0 || radius <= 0) return;
+    const int win = radius * 2 + 1;
+    const uint32_t inv = ((1u << 20) + static_cast<uint32_t>(win) / 2u) / static_cast<uint32_t>(win);
+
+    std::vector<uint32_t> sumR(static_cast<size_t>(w));
+    std::vector<uint32_t> sumG(static_cast<size_t>(w));
+    std::vector<uint32_t> sumB(static_cast<size_t>(w));
+
+    const uint32_t* firstRow = src;
+    const uint32_t* lastRow = src + static_cast<size_t>(h - 1) * w;
+    for (int x = 0; x < w; ++x) {
+        uint32_t px = firstRow[x];
+        sumR[x] = ((px >> 16) & 0xFFu) * static_cast<uint32_t>(radius + 1);
+        sumG[x] = ((px >> 8)  & 0xFFu) * static_cast<uint32_t>(radius + 1);
+        sumB[x] = (px         & 0xFFu) * static_cast<uint32_t>(radius + 1);
+    }
+    for (int i = 1; i <= radius; ++i) {
+        const uint32_t* row = src + static_cast<size_t>((std::min)(i, h - 1)) * w;
+        for (int x = 0; x < w; ++x) {
+            uint32_t px = row[x];
+            sumR[x] += (px >> 16) & 0xFFu;
+            sumG[x] += (px >> 8)  & 0xFFu;
+            sumB[x] += px & 0xFFu;
+        }
+    }
+
+    for (int y = 0; y < h; ++y) {
+        uint32_t* dRow = dst + static_cast<size_t>(y) * w;
+        const int addY = y + radius + 1;
+        const int remY = y - radius;
+        const uint32_t* addRow = (addY < h) ? (src + static_cast<size_t>(addY) * w) : lastRow;
+        const uint32_t* remRow = (remY >= 0) ? (src + static_cast<size_t>(remY) * w) : firstRow;
+
+        for (int x = 0; x < w; ++x) {
+            uint32_t r = (sumR[x] * inv) >> 20;
+            uint32_t g = (sumG[x] * inv) >> 20;
+            uint32_t b = (sumB[x] * inv) >> 20;
+            dRow[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+
+            uint32_t addPx = addRow[x];
+            uint32_t remPx = remRow[x];
+            sumR[x] += ((addPx >> 16) & 0xFFu) - ((remPx >> 16) & 0xFFu);
+            sumG[x] += ((addPx >> 8)  & 0xFFu) - ((remPx >> 8)  & 0xFFu);
+            sumB[x] += (addPx         & 0xFFu) - (remPx         & 0xFFu);
+        }
+    }
+}
+
+inline int BlurRadiusFromStroke(int strokeWidth) {
+    // kMosaicPresets = { 8, 14, 22 } -> 对应 3-pass Box Blur 单次半径 { 6, 11, 17 }
+    return (std::max)(4, (strokeWidth * 4 + 2) / 5);
+}
+
+// 对 screen 中 [x0, x1) x [y0, y1) 生成平滑模糊后的独立 Bitmap（带外扩采样边距，消除局部边界色差）
+inline std::unique_ptr<Gdiplus::Bitmap> BuildBlurredRegionBitmap(
+    const ScreenCaptureData& screen, int x0, int y0, int x1, int y1, int blurRadius) {
+    if (!screen.HasPixels()) return nullptr;
+    x0 = (std::max)(0, x0);
+    y0 = (std::max)(0, y0);
+    x1 = (std::min)(screen.vw, x1);
+    y1 = (std::min)(screen.vh, y1);
+    int outW = x1 - x0;
+    int outH = y1 - y0;
+    if (outW <= 0 || outH <= 0) return nullptr;
+
+    blurRadius = (std::max)(2, blurRadius);
+    int pad = (std::min)(blurRadius * 2, 40);
+    int sx0 = (std::max)(0, x0 - pad);
+    int sy0 = (std::max)(0, y0 - pad);
+    int sx1 = (std::min)(screen.vw, x1 + pad);
+    int sy1 = (std::min)(screen.vh, y1 + pad);
+    int sw = sx1 - sx0;
+    int sh = sy1 - sy0;
+    if (sw <= 0 || sh <= 0) return nullptr;
+
+    // 面积较大且半径足够大时自动 2x 降采样，确保 4K 全屏大范围拖拽仍流畅 60fps
+    bool downsample = (static_cast<int64_t>(sw) * sh > 220000 && blurRadius >= 6 && sw >= 4 && sh >= 4);
+    int bw = downsample ? ((sw + 1) / 2) : sw;
+    int bh = downsample ? ((sh + 1) / 2) : sh;
+    int workRadius = downsample ? (std::max)(2, (blurRadius + 1) / 2) : blurRadius;
+
+    std::vector<uint32_t> bufA(static_cast<size_t>(bw) * bh);
+    std::vector<uint32_t> bufB(static_cast<size_t>(bw) * bh);
+
+    if (downsample) {
+        for (int y = 0; y < bh; ++y) {
+            int yA = sy0 + y * 2;
+            int yB = (std::min)(sy1 - 1, yA + 1);
+            const uint32_t* rA = screen.pixels + static_cast<size_t>(yA) * screen.vw;
+            const uint32_t* rB = screen.pixels + static_cast<size_t>(yB) * screen.vw;
+            uint32_t* dRow = bufA.data() + static_cast<size_t>(y) * bw;
+            for (int x = 0; x < bw; ++x) {
+                int xA = sx0 + x * 2;
+                int xB = (std::min)(sx1 - 1, xA + 1);
+                uint32_t p0 = rA[xA], p1 = rA[xB], p2 = rB[xA], p3 = rB[xB];
+                uint32_t r = (((p0 >> 16) & 0xFFu) + ((p1 >> 16) & 0xFFu) + ((p2 >> 16) & 0xFFu) + ((p3 >> 16) & 0xFFu) + 2u) >> 2;
+                uint32_t g = (((p0 >> 8)  & 0xFFu) + ((p1 >> 8)  & 0xFFu) + ((p2 >> 8)  & 0xFFu) + ((p3 >> 8)  & 0xFFu) + 2u) >> 2;
+                uint32_t b = ((p0 & 0xFFu) + (p1 & 0xFFu) + (p2 & 0xFFu) + (p3 & 0xFFu) + 2u) >> 2;
+                dRow[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+        }
+    } else {
+        for (int y = 0; y < bh; ++y) {
+            const uint32_t* sRow = screen.pixels + static_cast<size_t>(sy0 + y) * screen.vw + sx0;
+            uint32_t* dRow = bufA.data() + static_cast<size_t>(y) * bw;
+            memcpy(dRow, sRow, static_cast<size_t>(bw) * sizeof(uint32_t));
+        }
+    }
+
+    // 3 次可分离 Box Blur（数学收敛于高斯核）
+    for (int pass = 0; pass < 3; ++pass) {
+        BoxBlurHorizontal(bufA.data(), bufB.data(), bw, bh, workRadius);
+        BoxBlurVertical(bufB.data(), bufA.data(), bw, bh, workRadius);
+    }
+
+    auto out = std::make_unique<Gdiplus::Bitmap>(outW, outH, PixelFormat32bppARGB);
+    if (!out || out->GetLastStatus() != Gdiplus::Ok) return nullptr;
+
+    Gdiplus::Rect lockRc(0, 0, outW, outH);
+    Gdiplus::BitmapData bd = {};
+    if (out->LockBits(&lockRc, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &bd) != Gdiplus::Ok) {
+        return nullptr;
+    }
+
+    auto* dstBase = static_cast<uint8_t*>(bd.Scan0);
+    int cropX = x0 - sx0;
+    int cropY = y0 - sy0;
+
+    if (!downsample) {
+        for (int y = 0; y < outH; ++y) {
+            const uint32_t* sRow = bufA.data() + static_cast<size_t>(cropY + y) * bw + cropX;
+            auto* dRow = reinterpret_cast<uint32_t*>(dstBase + static_cast<size_t>(y) * bd.Stride);
+            memcpy(dRow, sRow, static_cast<size_t>(outW) * sizeof(uint32_t));
+        }
+    } else {
+        // 双线性插值还原到精确 1:1 尺寸，过渡完全平滑无块感
+        for (int y = 0; y < outH; ++y) {
+            float fy = (static_cast<float>(cropY + y) + 0.5f) * 0.5f - 0.5f;
+            int iy0 = (std::max)(0, (std::min)(static_cast<int>(std::floor(fy)), bh - 1));
+            int iy1 = (std::min)(bh - 1, iy0 + 1);
+            int wy = static_cast<int>((std::max)(0.0f, (std::min)(1.0f, fy - static_cast<float>(iy0))) * 256.0f + 0.5f);
+            int iwy = 256 - wy;
+
+            const uint32_t* r0 = bufA.data() + static_cast<size_t>(iy0) * bw;
+            const uint32_t* r1 = bufA.data() + static_cast<size_t>(iy1) * bw;
+            auto* dRow = reinterpret_cast<uint32_t*>(dstBase + static_cast<size_t>(y) * bd.Stride);
+
+            for (int x = 0; x < outW; ++x) {
+                float fx = (static_cast<float>(cropX + x) + 0.5f) * 0.5f - 0.5f;
+                int ix0 = (std::max)(0, (std::min)(static_cast<int>(std::floor(fx)), bw - 1));
+                int ix1 = (std::min)(bw - 1, ix0 + 1);
+                int wx = static_cast<int>((std::max)(0.0f, (std::min)(1.0f, fx - static_cast<float>(ix0))) * 256.0f + 0.5f);
+                int iwx = 256 - wx;
+
+                uint32_t p00 = r0[ix0], p10 = r0[ix1], p01 = r1[ix0], p11 = r1[ix1];
+                int w00 = iwx * iwy, w10 = wx * iwy, w01 = iwx * wy, w11 = wx * wy;
+                uint32_t r = static_cast<uint32_t>(((p00 >> 16) & 0xFFu) * w00 + ((p10 >> 16) & 0xFFu) * w10 +
+                                                   ((p01 >> 16) & 0xFFu) * w01 + ((p11 >> 16) & 0xFFu) * w11) >> 16;
+                uint32_t g = static_cast<uint32_t>(((p00 >> 8)  & 0xFFu) * w00 + ((p10 >> 8)  & 0xFFu) * w10 +
+                                                   ((p01 >> 8)  & 0xFFu) * w01 + ((p11 >> 8)  & 0xFFu) * w11) >> 16;
+                uint32_t b = static_cast<uint32_t>((p00         & 0xFFu) * w00 + (p10         & 0xFFu) * w10 +
+                                                   (p01         & 0xFFu) * w01 + (p11         & 0xFFu) * w11) >> 16;
+                dRow[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+    out->UnlockBits(&bd);
+    return out;
+}
+
+inline void DrawBlurRect(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
+                         const RECT& rect, int strokeWidth, int ox, int oy) {
+    int x0 = (std::max)(0, static_cast<int>(rect.left));
+    int y0 = (std::max)(0, static_cast<int>(rect.top));
+    int x1 = (std::min)(screen.vw, static_cast<int>(rect.right));
+    int y1 = (std::min)(screen.vh, static_cast<int>(rect.bottom));
+    if (x1 <= x0 || y1 <= y0) return;
+
+    auto blurBmp = BuildBlurredRegionBitmap(screen, x0, y0, x1, y1, BlurRadiusFromStroke(strokeWidth));
+    if (!blurBmp) return;
+
+    auto prevSmooth = g.GetSmoothingMode();
+    auto prevInterp = g.GetInterpolationMode();
+    g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
+    g.SetInterpolationMode(Gdiplus::InterpolationModeNearestNeighbor);
+    g.DrawImage(blurBmp.get(), x0 - ox, y0 - oy, x1 - x0, y1 - y0);
+    g.SetInterpolationMode(prevInterp);
+    g.SetSmoothingMode(prevSmooth);
+}
+
+inline void DrawBlurBrush(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
+                          const std::vector<POINT>& points, int strokeWidth, int ox, int oy) {
+    if (points.empty() || !screen.HasPixels()) return;
+    int blockSize = (std::max)(6, strokeWidth);
+    float brushW = static_cast<float>(blockSize * 3);
+    int pad = static_cast<int>(std::ceil(brushW * 0.5f)) + 2;
+
+    LONG minX = points[0].x, maxX = points[0].x;
+    LONG minY = points[0].y, maxY = points[0].y;
+    for (const auto& pt : points) {
+        if (pt.x < minX) minX = pt.x;
+        if (pt.x > maxX) maxX = pt.x;
+        if (pt.y < minY) minY = pt.y;
+        if (pt.y > maxY) maxY = pt.y;
+    }
+
+    int x0 = (std::max)(0, static_cast<int>(minX) - pad);
+    int y0 = (std::max)(0, static_cast<int>(minY) - pad);
+    int x1 = (std::min)(screen.vw, static_cast<int>(maxX) + pad);
+    int y1 = (std::min)(screen.vh, static_cast<int>(maxY) + pad);
+    if (x1 <= x0 || y1 <= y0) return;
+
+    auto blurBmp = BuildBlurredRegionBitmap(screen, x0, y0, x1, y1, BlurRadiusFromStroke(strokeWidth));
+    if (!blurBmp) return;
+
+    Gdiplus::TextureBrush texBr(blurBmp.get(), Gdiplus::WrapModeClamp);
+    texBr.TranslateTransform(static_cast<Gdiplus::REAL>(x0 - ox),
+                             static_cast<Gdiplus::REAL>(y0 - oy));
+
+    if (points.size() == 1) {
+        float r = brushW * 0.5f;
+        g.FillEllipse(&texBr,
+                      static_cast<float>(points[0].x - ox) - r,
+                      static_cast<float>(points[0].y - oy) - r,
+                      brushW, brushW);
+    } else {
+        std::vector<Gdiplus::PointF> pts;
+        pts.reserve(points.size());
+        for (const auto& pt : points) {
+            pts.push_back(Gdiplus::PointF(static_cast<float>(pt.x - ox),
+                                          static_cast<float>(pt.y - oy)));
+        }
+        Gdiplus::Pen pen(&texBr, brushW);
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+        pen.SetLineJoin(Gdiplus::LineJoinRound);
+        g.DrawLines(&pen, pts.data(), static_cast<INT>(pts.size()));
+    }
+}
+
 inline void DrawAnnotation(Gdiplus::Graphics& g, const Annotation& a,
                            const ScreenCaptureData& screen, int ox, int oy) {
     switch (a.type) {
@@ -110,8 +453,22 @@ inline void DrawAnnotation(Gdiplus::Graphics& g, const Annotation& a,
             break;
         }
         case ToolType::Mosaic: {
-            if (a.points.empty()) break;
             int blockSize = (std::max)(6, a.strokeWidth);
+            if (a.mosaicMode == MosaicMode::Rect) {
+                RECT r = NormalizeRect(a.start, a.end);
+                if (RectWidth(r) < 1 || RectHeight(r) < 1) break;
+                if (a.mosaicStyle == MosaicStyle::Blur) {
+                    DrawBlurRect(g, screen, r, blockSize, ox, oy);
+                } else {
+                    DrawMosaicRect(g, screen, r, blockSize, ox, oy);
+                }
+                break;
+            }
+            if (a.points.empty()) break;
+            if (a.mosaicStyle == MosaicStyle::Blur) {
+                DrawBlurBrush(g, screen, a.points, blockSize, ox, oy);
+                break;
+            }
             int radiusBlocks = 1; // 每次覆盖约 (2*r+1) 块宽度
             auto prevMode = g.GetSmoothingMode();
             g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
@@ -305,6 +662,9 @@ inline RECT GetAnnotationBounds(const Annotation& a, Gdiplus::Graphics* existing
         case ToolType::Pen:
         case ToolType::Highlight:
         case ToolType::Mosaic: {
+            if (a.type == ToolType::Mosaic && a.mosaicMode == MosaicMode::Rect) {
+                return NormalizeRect(a.start, a.end);
+            }
             if (a.points.empty()) return { a.start.x, a.start.y, a.start.x, a.start.y };
             LONG minX = a.points[0].x, maxX = a.points[0].x;
             LONG minY = a.points[0].y, maxY = a.points[0].y;
@@ -334,7 +694,8 @@ inline void GetAnnotationHandles(const Annotation& a, std::vector<std::pair<AnnH
     if (a.type == ToolType::Arrow) {
         out.push_back({ AnnHandle::Start, a.start });
         out.push_back({ AnnHandle::End, a.end });
-    } else if (a.type == ToolType::Rect || a.type == ToolType::Ellipse) {
+    } else if (a.type == ToolType::Rect || a.type == ToolType::Ellipse ||
+               (a.type == ToolType::Mosaic && a.mosaicMode == MosaicMode::Rect)) {
         RECT r = NormalizeRect(a.start, a.end);
         int l = r.left, t = r.top, ri = r.right, b = r.bottom;
         int mx = (l + ri) / 2, my = (t + b) / 2;
@@ -432,6 +793,13 @@ inline bool HitTestAnnotationBody(const Annotation& a, POINT pt, float scale) {
         case ToolType::Pen:
         case ToolType::Highlight:
         case ToolType::Mosaic: {
+            if (a.type == ToolType::Mosaic && a.mosaicMode == MosaicMode::Rect) {
+                RECT r = NormalizeRect(a.start, a.end);
+                if (RectWidth(r) < 1 || RectHeight(r) < 1) return false;
+                int pad = (std::max)(4, static_cast<int>(std::lround(4.0f * scale)));
+                RECT hit = { r.left - pad, r.top - pad, r.right + pad, r.bottom + pad };
+                return PointInRect(pt, hit);
+            }
             if (a.points.empty()) return false;
             float tol = 0.0f;
             if (a.type == ToolType::Highlight) {
@@ -511,7 +879,8 @@ inline void DrawAnnotationSelection(Gdiplus::Graphics& g, const Annotation& a, b
     }
 
     RECT r = GetAnnotationBounds(a, &g);
-    float pad = (a.type == ToolType::Rect || a.type == ToolType::Ellipse)
+    float pad = (a.type == ToolType::Rect || a.type == ToolType::Ellipse ||
+                 (a.type == ToolType::Mosaic && a.mosaicMode == MosaicMode::Rect))
         ? 0.0f
         : 3.0f * scale;
     float x = static_cast<float>(r.left) - pad;

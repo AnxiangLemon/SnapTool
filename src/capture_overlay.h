@@ -64,6 +64,8 @@ public:
         m_hoverBtnIdx = -1;
         m_hoverColorIdx = -1;
         m_hoverSizeIdx = -1;
+        m_hoverMosaicModeIdx = -1;
+        m_hoverMosaicStyleIdx = -1;
         m_pressedToolbarBtn = -1;
         m_rbuttonDown = false;
         m_toastText.clear();
@@ -122,6 +124,8 @@ public:
         std::vector<ToolbarBtn>().swap(m_toolbarBtns);
         std::vector<RECT>().swap(m_sizeRects);
         std::vector<RECT>().swap(m_colorRects);
+        std::vector<RECT>().swap(m_mosaicModeRects);
+        std::vector<RECT>().swap(m_mosaicStyleRects);
         std::wstring().swap(m_toastText);
         if (hadResources) {
             RequestIdleMemoryTrim();
@@ -292,7 +296,10 @@ private:
     }
 
     void SyncSubBarFromAnnotation(const Annotation& a) {
-        if (a.type != ToolType::Mosaic) {
+        if (a.type == ToolType::Mosaic) {
+            m_mosaicMode = a.mosaicMode;
+            m_mosaicStyle = a.mosaicStyle;
+        } else {
             for (int i = 0; i < static_cast<int>(_countof(kColorPresets)); ++i) {
                 if (kColorPresets[i].rgb == a.color) {
                     m_colorIdx = i;
@@ -328,6 +335,8 @@ private:
         m_toolbarBtns.clear();
         m_colorRects.clear();
         m_sizeRects.clear();
+        m_mosaicModeRects.clear();
+        m_mosaicStyleRects.clear();
         m_toolbarRect = { 0, 0, 0, 0 };
         m_subBarRect = { 0, 0, 0, 0 };
         if (m_phase != Phase::Editing) return;
@@ -339,7 +348,7 @@ private:
             { ToolbarAction::ToolArrow,     L"箭头",                 false },
             { ToolbarAction::ToolPen,       L"画笔",                 false },
             { ToolbarAction::ToolHighlight, L"荧光笔",               false },
-            { ToolbarAction::ToolMosaic,    L"马赛克",               false },
+            { ToolbarAction::ToolMosaic,    L"马赛克 / 高斯模糊",    false },
             { ToolbarAction::ToolStep,      L"序号标记",             false },
             { ToolbarAction::ToolText,      L"文字",                 true  },
             { ToolbarAction::Undo,          L"撤销 (Ctrl+Z)",        false },
@@ -402,16 +411,23 @@ private:
             cx += btnW + (defs[i].sep ? sepW : gap);
         }
 
-        // 二级属性栏（粗细/字号 + 颜色）
+        // 二级属性栏（粗细/字号 + 颜色 或 马赛克形态切换）
         if (hasSub) {
             int subPadX = static_cast<int>(10 * m_scale);
             int szItemW = static_cast<int>(24 * m_scale);
             int colItemW = static_cast<int>(22 * m_scale);
-            bool showColors = (subTool != ToolType::Mosaic);
+            int modeItemW = static_cast<int>(26 * m_scale);
+            int modeItemH = static_cast<int>(24 * m_scale);
+            int modeGap = static_cast<int>(4 * m_scale);
+            bool isMosaic = (subTool == ToolType::Mosaic);
+            bool showColors = !isMosaic;
 
             int subW = subPadX * 2 + szItemW * 3;
             if (showColors) {
                 subW += static_cast<int>(14 * m_scale) + colItemW * static_cast<int>(_countof(kColorPresets));
+            } else {
+                int groupW = modeItemW * 2 + modeGap;
+                subW += static_cast<int>(14 * m_scale) + groupW + static_cast<int>(14 * m_scale) + groupW;
             }
             int sy = placeSubBelow
                 ? (m_toolbarRect.bottom + static_cast<int>(6 * m_scale))
@@ -432,6 +448,17 @@ private:
                 for (size_t i = 0; i < _countof(kColorPresets); ++i) {
                     m_colorRects.push_back({ ix, cy - colItemW / 2, ix + colItemW, cy + colItemW / 2 });
                     ix += colItemW;
+                }
+            } else {
+                ix += static_cast<int>(14 * m_scale);
+                for (int i = 0; i < 2; ++i) {
+                    m_mosaicModeRects.push_back({ ix, cy - modeItemH / 2, ix + modeItemW, cy + modeItemH / 2 });
+                    ix += modeItemW + (i == 0 ? modeGap : 0);
+                }
+                ix += static_cast<int>(14 * m_scale);
+                for (int i = 0; i < 2; ++i) {
+                    m_mosaicStyleRects.push_back({ ix, cy - modeItemH / 2, ix + modeItemW, cy + modeItemH / 2 });
+                    ix += modeItemW + (i == 0 ? modeGap : 0);
                 }
             }
         }
@@ -812,6 +839,16 @@ private:
             }
             if (m_isDrawing) {
                 DrawAnnotation(g, m_currentDraw, m_screen, 0, 0);
+                if (m_currentDraw.type == ToolType::Mosaic && m_currentDraw.mosaicMode == MosaicMode::Rect) {
+                    RECT mr = NormalizeRect(m_currentDraw.start, m_currentDraw.end);
+                    if (RectWidth(mr) >= 1 && RectHeight(mr) >= 1) {
+                        Gdiplus::Pen guidePen(Gdiplus::Color(210, 56, 189, 248), 1.3f * m_scale);
+                        guidePen.SetDashStyle(Gdiplus::DashStyleDash);
+                        g.DrawRectangle(&guidePen,
+                                        static_cast<float>(mr.left), static_cast<float>(mr.top),
+                                        static_cast<float>(RectWidth(mr)), static_cast<float>(RectHeight(mr)));
+                    }
+                }
             }
             g.ResetClip();
 
@@ -1068,6 +1105,124 @@ private:
                         g.DrawEllipse(&hovP, cx - orad, cy - orad, orad * 2, orad * 2);
                     }
                 }
+            } else if (!m_mosaicModeRects.empty()) {
+                float sx = static_cast<float>(m_sizeRects.back().right) + 7.0f * m_scale;
+                g.DrawLine(&sepPen, sx, m_subBarRect.top + 8 * m_scale, sx, m_subBarRect.bottom - 8 * m_scale);
+
+                auto drawSubBtnBg = [&](const RECT& r, bool active, bool hovered) {
+                    if (!active && !hovered) return;
+                    Gdiplus::GraphicsPath hp;
+                    AddRoundedRectPath(hp, static_cast<float>(r.left), static_cast<float>(r.top),
+                                       static_cast<float>(RectWidth(r)), static_cast<float>(RectHeight(r)),
+                                       4.5f * m_scale);
+                    Gdiplus::SolidBrush hbr(active
+                        ? Gdiplus::Color(220, 37, 99, 235)
+                        : Gdiplus::Color(70, 255, 255, 255));
+                    g.FillPath(&hbr, &hp);
+                };
+
+                // 形态切换：涂抹 / 矩形
+                for (int i = 0; i < static_cast<int>(m_mosaicModeRects.size()); ++i) {
+                    const RECT& r = m_mosaicModeRects[i];
+                    bool active = (i == 0 && m_mosaicMode == MosaicMode::Brush) ||
+                                  (i == 1 && m_mosaicMode == MosaicMode::Rect);
+                    drawSubBtnBg(r, active, i == m_hoverMosaicModeIdx);
+
+                    float cx = (r.left + r.right) * 0.5f;
+                    float cy = (r.top + r.bottom) * 0.5f;
+                    float s = m_scale * 0.85f;
+                    Gdiplus::Color iconCol = active
+                        ? Gdiplus::Color(255, 255, 255, 255)
+                        : Gdiplus::Color(235, 225, 232, 245);
+
+                    if (i == 0) {
+                        DrawToolbarIcon(g, ToolbarAction::ToolPen, cx, cy, s, iconCol);
+                    } else {
+                        DrawToolbarIcon(g, ToolbarAction::ToolRect, cx, cy, s, iconCol);
+                    }
+                }
+
+                // 效果切换：像素马赛克 / 高斯模糊
+                if (!m_mosaicStyleRects.empty()) {
+                    float sx2 = static_cast<float>(m_mosaicModeRects.back().right) + 7.0f * m_scale;
+                    g.DrawLine(&sepPen, sx2, m_subBarRect.top + 8 * m_scale, sx2, m_subBarRect.bottom - 8 * m_scale);
+
+                    for (int i = 0; i < static_cast<int>(m_mosaicStyleRects.size()); ++i) {
+                        const RECT& r = m_mosaicStyleRects[i];
+                        bool active = (i == 0 && m_mosaicStyle == MosaicStyle::Pixelate) ||
+                                      (i == 1 && m_mosaicStyle == MosaicStyle::Blur);
+                        drawSubBtnBg(r, active, i == m_hoverMosaicStyleIdx);
+
+                        float cx = (r.left + r.right) * 0.5f;
+                        float cy = (r.top + r.bottom) * 0.5f;
+                        float s = m_scale * 0.85f;
+                        Gdiplus::Color iconCol = active
+                            ? Gdiplus::Color(255, 255, 255, 255)
+                            : Gdiplus::Color(235, 225, 232, 245);
+
+                        if (i == 0) {
+                            // 像素马赛克图标（3x3 棋盘格）
+                            DrawToolbarIcon(g, ToolbarAction::ToolMosaic, cx, cy, s, iconCol);
+                        } else {
+                            // 高斯模糊图标（水滴轮廓 + 柔和半透明内芯）
+                            Gdiplus::GraphicsPath drop;
+                            drop.AddBezier(
+                                cx, cy - 6.8f * s,
+                                cx + 4.8f * s, cy - 1.2f * s,
+                                cx + 6.0f * s, cy + 5.8f * s,
+                                cx, cy + 6.4f * s);
+                            drop.AddBezier(
+                                cx, cy + 6.4f * s,
+                                cx - 6.0f * s, cy + 5.8f * s,
+                                cx - 4.8f * s, cy - 1.2f * s,
+                                cx, cy - 6.8f * s);
+                            drop.CloseFigure();
+
+                            Gdiplus::SolidBrush softFill(Gdiplus::Color(115, iconCol.GetR(), iconCol.GetG(), iconCol.GetB()));
+                            Gdiplus::Pen dropPen(iconCol, (std::max)(1.4f, 1.65f * s));
+                            dropPen.SetLineJoin(Gdiplus::LineJoinRound);
+                            g.FillPath(&softFill, &drop);
+                            g.DrawPath(&dropPen, &drop);
+                        }
+                    }
+                }
+
+                // 二级栏按钮悬停文字提示
+                const RECT* tipAnchor = nullptr;
+                const wchar_t* tip = nullptr;
+                if (m_hoverMosaicModeIdx >= 0 && m_hoverMosaicModeIdx < static_cast<int>(m_mosaicModeRects.size())) {
+                    tipAnchor = &m_mosaicModeRects[m_hoverMosaicModeIdx];
+                    tip = (m_hoverMosaicModeIdx == 0) ? L"涂抹区域" : L"矩形框选";
+                } else if (m_hoverMosaicStyleIdx >= 0 && m_hoverMosaicStyleIdx < static_cast<int>(m_mosaicStyleRects.size())) {
+                    tipAnchor = &m_mosaicStyleRects[m_hoverMosaicStyleIdx];
+                    tip = (m_hoverMosaicStyleIdx == 0) ? L"像素马赛克" : L"高斯模糊";
+                }
+                if (tipAnchor && tip) {
+                    Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
+                    Gdiplus::Font font(&ff, 11.5f * m_scale, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                    Gdiplus::RectF mr;
+                    g.MeasureString(tip, -1, &font, Gdiplus::PointF(0, 0), &mr);
+                    float tw = mr.Width + 14 * m_scale;
+                    float th = mr.Height + 6 * m_scale;
+                    float tx = (tipAnchor->left + tipAnchor->right) * 0.5f - tw * 0.5f;
+                    tx = (std::max)(6.0f, (std::min)(tx, static_cast<float>(m_screen.vw) - tw - 6.0f));
+                    bool subBelow = (m_subBarRect.top >= m_toolbarRect.bottom);
+                    float ty = subBelow
+                        ? (static_cast<float>(m_subBarRect.bottom) + 6 * m_scale)
+                        : (static_cast<float>(m_subBarRect.top) - th - 6 * m_scale);
+                    if (ty + th > m_screen.vh - 6.0f) ty = static_cast<float>(m_subBarRect.top) - th - 6 * m_scale;
+                    if (ty < 6.0f) ty = static_cast<float>(m_subBarRect.bottom) + 6 * m_scale;
+
+                    Gdiplus::GraphicsPath tp;
+                    AddRoundedRectPath(tp, tx, ty, tw, th, 4.0f * m_scale);
+                    Gdiplus::SolidBrush tbg(Gdiplus::Color(235, 15, 18, 26));
+                    Gdiplus::SolidBrush ttxt(Gdiplus::Color(255, 240, 245, 255));
+                    g.FillPath(&tbg, &tp);
+                    Gdiplus::StringFormat sf;
+                    sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+                    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                    g.DrawString(tip, -1, &font, Gdiplus::RectF(tx, ty, tw, th), &sf, &ttxt);
+                }
             }
         }
     }
@@ -1258,6 +1413,38 @@ private:
                                 return 0;
                             }
                         }
+                        for (int i = 0; i < static_cast<int>(m_mosaicModeRects.size()); ++i) {
+                            if (PointInRect(pt, m_mosaicModeRects[i])) {
+                                MosaicMode newMode = (i == 0) ? MosaicMode::Brush : MosaicMode::Rect;
+                                m_mosaicMode = newMode;
+                                m_tool = ToolType::Mosaic;
+                                if (m_selectedAnnIdx >= 0 && m_selectedAnnIdx < static_cast<int>(m_annotations.size()) &&
+                                    m_annotations[m_selectedAnnIdx].type == ToolType::Mosaic &&
+                                    m_annotations[m_selectedAnnIdx].mosaicMode != newMode) {
+                                    m_selectedAnnIdx = -1;
+                                }
+                                Redraw();
+                                return 0;
+                            }
+                        }
+                        for (int i = 0; i < static_cast<int>(m_mosaicStyleRects.size()); ++i) {
+                            if (PointInRect(pt, m_mosaicStyleRects[i])) {
+                                MosaicStyle newStyle = (i == 0) ? MosaicStyle::Pixelate : MosaicStyle::Blur;
+                                m_mosaicStyle = newStyle;
+                                if (m_selectedAnnIdx >= 0 && m_selectedAnnIdx < static_cast<int>(m_annotations.size()) &&
+                                    m_annotations[m_selectedAnnIdx].type == ToolType::Mosaic) {
+                                    auto& ann = m_annotations[m_selectedAnnIdx];
+                                    if (ann.mosaicStyle != newStyle) {
+                                        PushCurrentToUndo();
+                                        ann.mosaicStyle = newStyle;
+                                    }
+                                } else {
+                                    m_tool = ToolType::Mosaic;
+                                }
+                                Redraw();
+                                return 0;
+                            }
+                        }
                         return 0;
                     }
 
@@ -1361,13 +1548,16 @@ private:
                         m_isDrawing = true;
                         m_currentDraw = Annotation{};
                         m_currentDraw.type = m_tool;
+                        m_currentDraw.mosaicMode = m_mosaicMode;
+                        m_currentDraw.mosaicStyle = m_mosaicStyle;
                         m_currentDraw.color = kColorPresets[m_colorIdx].rgb;
                         m_currentDraw.strokeWidth = (m_tool == ToolType::Mosaic)
                             ? kMosaicPresets[m_sizeIdx]
                             : kStrokePresets[m_sizeIdx];
                         m_currentDraw.start = pt;
                         m_currentDraw.end = pt;
-                        if (m_tool == ToolType::Pen || m_tool == ToolType::Highlight || m_tool == ToolType::Mosaic) {
+                        if (m_tool == ToolType::Pen || m_tool == ToolType::Highlight ||
+                            (m_tool == ToolType::Mosaic && m_mosaicMode == MosaicMode::Brush)) {
                             m_currentDraw.points.push_back(pt);
                         }
                         SetCapture(m_hwnd);
@@ -1443,7 +1633,8 @@ private:
                                 ann.start = anchor;
                                 ann.end = clamped;
                             }
-                        } else if (ann.type == ToolType::Rect || ann.type == ToolType::Ellipse) {
+                        } else if (ann.type == ToolType::Rect || ann.type == ToolType::Ellipse ||
+                                   (ann.type == ToolType::Mosaic && ann.mosaicMode == MosaicMode::Rect)) {
                             RECT r = NormalizeRect(m_annDragOrig.start, m_annDragOrig.end);
                             bool isCorner = (m_annDragHandle == AnnHandle::TL || m_annDragHandle == AnnHandle::TR ||
                                              m_annDragHandle == AnnHandle::BR || m_annDragHandle == AnnHandle::BL);
@@ -1533,7 +1724,7 @@ private:
                         };
                         if (m_currentDraw.type == ToolType::Pen ||
                             m_currentDraw.type == ToolType::Highlight ||
-                            m_currentDraw.type == ToolType::Mosaic) {
+                            (m_currentDraw.type == ToolType::Mosaic && m_currentDraw.mosaicMode == MosaicMode::Brush)) {
                             if (m_currentDraw.points.empty() ||
                                 std::abs(clamped.x - m_currentDraw.points.back().x) >= 2 ||
                                 std::abs(clamped.y - m_currentDraw.points.back().y) >= 2) {
@@ -1543,7 +1734,9 @@ private:
                             if (GetKeyState(VK_SHIFT) & 0x8000) {
                                 int dx = clamped.x - m_currentDraw.start.x;
                                 int dy = clamped.y - m_currentDraw.start.y;
-                                if (m_currentDraw.type == ToolType::Rect || m_currentDraw.type == ToolType::Ellipse) {
+                                if (m_currentDraw.type == ToolType::Rect ||
+                                    m_currentDraw.type == ToolType::Ellipse ||
+                                    (m_currentDraw.type == ToolType::Mosaic && m_currentDraw.mosaicMode == MosaicMode::Rect)) {
                                     int maxX = (dx >= 0) ? (m_selRect.right - m_currentDraw.start.x) : (m_currentDraw.start.x - m_selRect.left);
                                     int maxY = (dy >= 0) ? (m_selRect.bottom - m_currentDraw.start.y) : (m_currentDraw.start.y - m_selRect.top);
                                     int side = (std::min)((std::max)(std::abs(dx), std::abs(dy)), (std::min)(maxX, maxY));
@@ -1569,11 +1762,15 @@ private:
 
                     // 更新工具栏按钮与标注悬停高亮
                     int prevBtn = m_hoverBtnIdx, prevCol = m_hoverColorIdx, prevSz = m_hoverSizeIdx;
+                    int prevMosaicMode = m_hoverMosaicModeIdx;
+                    int prevMosaicStyle = m_hoverMosaicStyleIdx;
                     int prevHoverAnn = m_hoverAnnIdx;
                     AnnHandle prevHoverHandle = m_hoverAnnHandle;
                     m_hoverBtnIdx = -1;
                     m_hoverColorIdx = -1;
                     m_hoverSizeIdx = -1;
+                    m_hoverMosaicModeIdx = -1;
+                    m_hoverMosaicStyleIdx = -1;
                     m_hoverAnnIdx = -1;
                     m_hoverAnnHandle = AnnHandle::None;
                     if (PointInRect(pt, m_toolbarRect)) {
@@ -1590,6 +1787,12 @@ private:
                         for (int i = 0; i < static_cast<int>(m_colorRects.size()); ++i) {
                             if (PointInRect(pt, m_colorRects[i])) { m_hoverColorIdx = i; break; }
                         }
+                        for (int i = 0; i < static_cast<int>(m_mosaicModeRects.size()); ++i) {
+                            if (PointInRect(pt, m_mosaicModeRects[i])) { m_hoverMosaicModeIdx = i; break; }
+                        }
+                        for (int i = 0; i < static_cast<int>(m_mosaicStyleRects.size()); ++i) {
+                            if (PointInRect(pt, m_mosaicStyleRects[i])) { m_hoverMosaicStyleIdx = i; break; }
+                        }
                     } else if (!m_textEdit) {
                         if (m_selectedAnnIdx >= 0 && m_selectedAnnIdx < static_cast<int>(m_annotations.size())) {
                             m_hoverAnnHandle = HitTestAnnotationHandle(m_annotations[m_selectedAnnIdx], pt, m_scale);
@@ -1599,6 +1802,7 @@ private:
                         }
                     }
                     if (prevBtn != m_hoverBtnIdx || prevCol != m_hoverColorIdx || prevSz != m_hoverSizeIdx ||
+                        prevMosaicMode != m_hoverMosaicModeIdx || prevMosaicStyle != m_hoverMosaicStyleIdx ||
                         prevHoverAnn != m_hoverAnnIdx || prevHoverHandle != m_hoverAnnHandle) {
                         Redraw();
                     }
@@ -1673,9 +1877,10 @@ private:
                     ReleaseCapture();
                     m_isDrawing = false;
                     bool valid = false;
-                    if (m_currentDraw.type == ToolType::Pen ||
-                        m_currentDraw.type == ToolType::Highlight ||
-                        m_currentDraw.type == ToolType::Mosaic) {
+                    bool isFreehand = (m_currentDraw.type == ToolType::Pen ||
+                                       m_currentDraw.type == ToolType::Highlight ||
+                                       (m_currentDraw.type == ToolType::Mosaic && m_currentDraw.mosaicMode == MosaicMode::Brush));
+                    if (isFreehand) {
                         valid = !m_currentDraw.points.empty();
                     } else {
                         valid = (std::abs(m_currentDraw.end.x - m_currentDraw.start.x) >= 3 ||
@@ -1683,9 +1888,11 @@ private:
                     }
                     if (valid) {
                         ToolType drawnType = m_currentDraw.type;
+                        MosaicMode drawnMosaicMode = m_currentDraw.mosaicMode;
                         PushCurrentToUndo();
                         m_annotations.push_back(std::move(m_currentDraw));
-                        if (drawnType == ToolType::Rect || drawnType == ToolType::Ellipse || drawnType == ToolType::Arrow) {
+                        if (drawnType == ToolType::Rect || drawnType == ToolType::Ellipse || drawnType == ToolType::Arrow ||
+                            (drawnType == ToolType::Mosaic && drawnMosaicMode == MosaicMode::Rect)) {
                             m_selectedAnnIdx = static_cast<int>(m_annotations.size()) - 1;
                         } else {
                             m_selectedAnnIdx = -1;
@@ -1912,6 +2119,8 @@ private:
     RECT m_selRect = {};
 
     ToolType m_tool = ToolType::None;
+    MosaicMode m_mosaicMode = MosaicMode::Brush;
+    MosaicStyle m_mosaicStyle = MosaicStyle::Pixelate;
     int m_colorIdx = 0; // 默认红色
     int m_sizeIdx = 1;  // 默认中等粗细/字号
     int m_stepCounter = 1;
@@ -1935,9 +2144,13 @@ private:
     std::vector<ToolbarBtn> m_toolbarBtns;
     std::vector<RECT> m_sizeRects;
     std::vector<RECT> m_colorRects;
+    std::vector<RECT> m_mosaicModeRects;
+    std::vector<RECT> m_mosaicStyleRects;
     int m_hoverBtnIdx = -1;
     int m_hoverColorIdx = -1;
     int m_hoverSizeIdx = -1;
+    int m_hoverMosaicModeIdx = -1;
+    int m_hoverMosaicStyleIdx = -1;
     int m_pressedToolbarBtn = -1;
     bool m_rbuttonDown = false;
 
