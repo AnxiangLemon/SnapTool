@@ -1,0 +1,19 @@
+name: HDR test build
+on:
+  push:
+    branches: [hdr-capture]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: .\build.ps1 -RunSelfTest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SnapTool-HDR-x64
+          path: SnapTool.exe
+          if-no-files-found: error

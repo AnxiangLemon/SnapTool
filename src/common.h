@@ -15,6 +15,7 @@
 #include <shlobj.h>
 
 #include "resource.h"
+#include "hdr_capture.h"
 
 #include <algorithm>
 #include <cmath>
@@ -265,6 +266,7 @@ inline bool CaptureVirtualScreen(ScreenCaptureData& out, HWND excludeHwnd = null
     // 直接确保 DIBSection 像素 Alpha 全部为 0xFF，零拷贝复用 pBits
     size_t count = static_cast<size_t>(out.vw) * out.vh;
     auto* raw = static_cast<uint32_t*>(pBits);
+    hdr::Correct(raw, {out.vx, out.vy, out.vx + out.vw, out.vy + out.vh});
     for (size_t i = 0; i < count; ++i) {
         raw[i] |= 0xFF000000u;
     }

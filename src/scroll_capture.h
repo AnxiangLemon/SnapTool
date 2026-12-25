@@ -1149,6 +1149,7 @@ private:
 
         size_t cnt = static_cast<size_t>(w) * h;
         auto* raw = static_cast<uint32_t*>(m_capBits);
+        hdr::Correct(raw, m_rect);
         for (size_t i = 0; i < cnt; ++i) {
             raw[i] |= 0xFF000000u;
         }
