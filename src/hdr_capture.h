@@ -59,6 +59,9 @@ struct Tables {
 };
 
 inline bool ApplyFrame(const uint32_t* frame,RECT area,RECT clip,uint32_t* dst) {
+    if (!frame || !dst || clip.left>=clip.right || clip.top>=clip.bottom ||
+        clip.left<area.left || clip.top<area.top || clip.right>area.right ||
+        clip.bottom>area.bottom) return false;
     const size_t width=clip.right-clip.left;
     const size_t count=width*(clip.bottom-clip.top);
     // Ignore alpha: opaque black must also leave the GDI fallback intact.

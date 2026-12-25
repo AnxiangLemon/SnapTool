@@ -2,7 +2,8 @@ name: HDR test build
 on:
   push:
     branches: [hdr-capture]
-  workflow_dispatch:
+  pull_request:
+    paths: ['src/hdr_capture.h', 'tests/hdr.cpp']
 permissions:
   contents: read
 jobs:

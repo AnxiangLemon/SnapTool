@@ -240,7 +240,12 @@ inline bool CaptureVirtualScreen(ScreenCaptureData& out, HWND excludeHwnd = null
 
     // 截取完整虚拟桌面到 32bpp 自顶向下 DIBSection
     HDC hScreenDC = GetDC(nullptr);
+    if (!hScreenDC) return false;
     HDC hMemDC = CreateCompatibleDC(hScreenDC);
+    if (!hMemDC) {
+        ReleaseDC(nullptr, hScreenDC);
+        return false;
+    }
 
     BITMAPINFO bmi = {};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -259,9 +264,15 @@ inline bool CaptureVirtualScreen(ScreenCaptureData& out, HWND excludeHwnd = null
     }
 
     HGDIOBJ oldObj = SelectObject(hMemDC, hDib);
-    BitBlt(hMemDC, 0, 0, out.vw, out.vh, hScreenDC, out.vx, out.vy, SRCCOPY | CAPTUREBLT);
-    GdiFlush();
-    SelectObject(hMemDC, oldObj);
+    const BOOL copied = oldObj && BitBlt(hMemDC, 0, 0, out.vw, out.vh, hScreenDC, out.vx, out.vy, SRCCOPY | CAPTUREBLT);
+    const BOOL flushed = GdiFlush();
+    if (oldObj) SelectObject(hMemDC, oldObj);
+    if (!copied || !flushed) {
+        DeleteDC(hMemDC);
+        DeleteObject(hDib);
+        ReleaseDC(nullptr, hScreenDC);
+        return false;
+    }
 
     // 直接确保 DIBSection 像素 Alpha 全部为 0xFF，零拷贝复用 pBits
     size_t count = static_cast<size_t>(out.vw) * out.vh;

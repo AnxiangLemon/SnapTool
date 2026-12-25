@@ -1143,9 +1143,11 @@ private:
         int h = RectHeight(m_rect);
 
         HDC hScreen = GetDC(nullptr);
-        BitBlt(m_capDC, 0, 0, w, h, hScreen, m_rect.left, m_rect.top, SRCCOPY);
-        GdiFlush();
+        if (!hScreen) return StitchResult::MatchFailed;
+        const BOOL copied = BitBlt(m_capDC, 0, 0, w, h, hScreen, m_rect.left, m_rect.top, SRCCOPY);
+        const BOOL flushed = GdiFlush();
         ReleaseDC(nullptr, hScreen);
+        if (!copied || !flushed) return StitchResult::MatchFailed;
 
         size_t cnt = static_cast<size_t>(w) * h;
         auto* raw = static_cast<uint32_t*>(m_capBits);
