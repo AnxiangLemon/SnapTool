@@ -10,6 +10,12 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Test black frame fallback and clipped HDR replacement
+        shell: pwsh
+        run: |
+          g++ -std=c++17 -O2 -DUNICODE -D_UNICODE tests/hdr.cpp -o hdr-test.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\hdr-test.exe
       - shell: pwsh
         run: .\build.ps1 -RunSelfTest
       - uses: actions/upload-artifact@v4

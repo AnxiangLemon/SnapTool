@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstdint>
 #include <vector>
+#include <memory>
+#include <new>
 
 namespace snap::hdr {
 using Microsoft::WRL::ComPtr;
@@ -56,6 +58,18 @@ struct Tables {
     }
 };
 
+inline bool ApplyFrame(const uint32_t* frame,RECT area,RECT clip,uint32_t* dst) {
+    const size_t width=clip.right-clip.left;
+    const size_t count=width*(clip.bottom-clip.top);
+    // Ignore alpha: opaque black must also leave the GDI fallback intact.
+    if (std::none_of(frame,frame+count,[](uint32_t c){return (c&0xffffffu)!=0;})) return false;
+    for (int y=clip.top;y<clip.bottom;++y) {
+        auto row=dst+size_t(y-area.top)*(area.right-area.left)+(clip.left-area.left);
+        std::copy_n(frame+size_t(y-clip.top)*width,width,row);
+    }
+    return true;
+}
+
 inline bool Capture(IDXGIAdapter* adapter,IDXGIOutput6* output,const DXGI_OUTPUT_DESC1& d,
                     RECT area,RECT clip,uint32_t* dst,decltype(&D3D11CreateDevice) create) {
     ComPtr<ID3D11Device> device;
@@ -65,44 +79,55 @@ inline bool Capture(IDXGIAdapter* adapter,IDXGIOutput6* output,const DXGI_OUTPUT
     DXGI_FORMAT formats[]={DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_B8G8R8A8_UNORM};
     ComPtr<IDXGIOutputDuplication> dup;
     if (FAILED(output->DuplicateOutput1(device.Get(),0,2,formats,dup.GetAddressOf()))) return false;
-    DXGI_OUTDUPL_FRAME_INFO info{};
-    ComPtr<IDXGIResource> frame;
-    if (FAILED(dup->AcquireNextFrame(150,&info,frame.GetAddressOf()))) return false;
-    struct Guard { IDXGIOutputDuplication* p; ~Guard(){p->ReleaseFrame();} } guard{dup.Get()};
-    ComPtr<ID3D11Texture2D> tex,stage;
-    if (FAILED(frame.As(&tex))) return false;
-    D3D11_TEXTURE2D_DESC t{};
-    tex->GetDesc(&t);
-    if (t.Format!=formats[0]) return false;
-    auto bounds=d.DesktopCoordinates;
-    int w=bounds.right-bounds.left,h=bounds.bottom-bounds.top;
-    bool swap=d.Rotation==DXGI_MODE_ROTATION_ROTATE90 || d.Rotation==DXGI_MODE_ROTATION_ROTATE270;
-    if (int(t.Width)!=(swap?h:w) || int(t.Height)!=(swap?w:h)) return false;
-    t.Usage=D3D11_USAGE_STAGING;
-    t.BindFlags=t.MiscFlags=0;
-    t.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
-    if (FAILED(device->CreateTexture2D(&t,nullptr,stage.GetAddressOf()))) return false;
-    ctx->CopyResource(stage.Get(),tex.Get());
-    D3D11_MAPPED_SUBRESOURCE map{};
-    if (FAILED(ctx->Map(stage.Get(),0,D3D11_MAP_READ,0,&map))) return false;
-    static const Tables lut;
-    float scale=1.f/White(d.DeviceName);
-    for (int y=clip.top;y<clip.bottom;++y) {
-        auto row=dst+size_t(y-area.top)*(area.right-area.left)+(clip.left-area.left);
-        for (int x=clip.left;x<clip.right;++x) {
-            int a=x-bounds.left,b=y-bounds.top,u=a,v=b;
-            switch (d.Rotation) {
-            case DXGI_MODE_ROTATION_ROTATE90: u=b; v=w-1-a; break;
-            case DXGI_MODE_ROTATION_ROTATE180: u=w-1-a; v=h-1-b; break;
-            case DXGI_MODE_ROTATION_ROTATE270: u=h-1-b; v=a; break;
-            default: break;
+    // Validate each monitor separately before replacing any fallback pixels.
+    const size_t width=clip.right-clip.left;
+    const size_t count=width*(clip.bottom-clip.top);
+    std::unique_ptr<uint32_t[]> candidate(new(std::nothrow) uint32_t[count]);
+    if (!candidate) return false;
+    const float scale=1.f/White(d.DeviceName);
+    for (int attempt=0;attempt<4;++attempt) {
+        DXGI_OUTDUPL_FRAME_INFO info{};
+        ComPtr<IDXGIResource> frame;
+        if (FAILED(dup->AcquireNextFrame(attempt == 0 ? 150 : 60,&info,frame.GetAddressOf()))) return false;
+        struct Guard { IDXGIOutputDuplication* p; ~Guard(){p->ReleaseFrame();} } guard{dup.Get()};
+        // Pointer-only updates do not guarantee a new desktop image.
+        if (!info.LastPresentTime.QuadPart) continue;
+        ComPtr<ID3D11Texture2D> tex,stage;
+        if (FAILED(frame.As(&tex))) return false;
+        D3D11_TEXTURE2D_DESC t{};
+        tex->GetDesc(&t);
+        if (t.Format!=formats[0]) return false;
+        auto bounds=d.DesktopCoordinates;
+        int w=bounds.right-bounds.left,h=bounds.bottom-bounds.top;
+        bool swap=d.Rotation==DXGI_MODE_ROTATION_ROTATE90 || d.Rotation==DXGI_MODE_ROTATION_ROTATE270;
+        if (int(t.Width)!=(swap?h:w) || int(t.Height)!=(swap?w:h)) return false;
+        t.Usage=D3D11_USAGE_STAGING;
+        t.BindFlags=t.MiscFlags=0;
+        t.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        if (FAILED(device->CreateTexture2D(&t,nullptr,stage.GetAddressOf()))) return false;
+        ctx->CopyResource(stage.Get(),tex.Get());
+        D3D11_MAPPED_SUBRESOURCE map{};
+        if (FAILED(ctx->Map(stage.Get(),0,D3D11_MAP_READ,0,&map))) return false;
+        static const Tables lut;
+        for (int y=clip.top;y<clip.bottom;++y) {
+            auto row=candidate.get()+size_t(y-clip.top)*width;
+            for (int x=clip.left;x<clip.right;++x) {
+                int a=x-bounds.left,b=y-bounds.top,u=a,v=b;
+                switch (d.Rotation) {
+                case DXGI_MODE_ROTATION_ROTATE90: u=b; v=w-1-a; break;
+                case DXGI_MODE_ROTATION_ROTATE180: u=w-1-a; v=h-1-b; break;
+                case DXGI_MODE_ROTATION_ROTATE270: u=h-1-b; v=a; break;
+                default: break;
+                }
+                auto bytes=static_cast<const BYTE*>(map.pData)+size_t(v)*map.RowPitch+8*u;
+                uint32_t color=lut.pixel(reinterpret_cast<const uint16_t*>(bytes),scale);
+                *row++=color;
             }
-            auto bytes=static_cast<const BYTE*>(map.pData)+size_t(v)*map.RowPitch+8*u;
-            *row++=lut.pixel(reinterpret_cast<const uint16_t*>(bytes),scale);
         }
+        ctx->Unmap(stage.Get(),0);
+        if (ApplyFrame(candidate.get(),area,clip,dst)) return true;
     }
-    ctx->Unmap(stage.Get(),0);
-    return true;
+    return false;
 }
 
 // Keep the original top-down GDI DIB for SDR outputs and on any capture failure.
