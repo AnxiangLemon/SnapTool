@@ -16,8 +16,16 @@ enum class StitchResult {
     NoChange,
     ScrolledUp,
     MatchFailed,
-    MaxHeightReached
+    MaxHeightReached,
+    CaptureWaiting,
+    CaptureUnavailable
 };
+
+enum class FinishDisposition { Wait, NoFrame, Finish };
+inline FinishDisposition FinishAfterCapture(StitchResult result,bool empty) {
+    if (result==StitchResult::CaptureWaiting) return FinishDisposition::Wait;
+    return empty ? FinishDisposition::NoFrame : FinishDisposition::Finish;
+}
 
 class ScrollStitcher {
 public:
@@ -915,6 +923,11 @@ public:
             m_borderWnds[i] = nullptr;
         }
         FreeCaptureBuffer();
+        m_hdrSession.Reset();
+        m_hdrPolicy = {};
+        m_hdrDeadline = 0;
+        m_finishPending = false;
+        m_finishing = false;
         m_stitcher.Reset(0, 0);
         std::vector<BarButton>().swap(m_barBtns);
         std::wstring().swap(m_statusNote);
@@ -1137,21 +1150,52 @@ private:
         m_statusAreaRight = rx - static_cast<int>(4 * m_scale);
     }
 
+    void StopCapture() {
+        StopAutoScroll();
+        m_hdrPolicy.mode = hdr::ScrollPolicy::Mode::Failed;
+        m_hdrSession.Reset();
+        m_statusNote = m_stitcher.Empty() ? L"捕获失败，请重新开始" : L"HDR 捕获已中断，请保存或重新开始";
+        if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
+        // Leave polling alive so Escape and a pending finish remain usable.
+    }
+
     StitchResult CaptureAndStitchOnce() {
+        if (m_hdrPolicy.mode == hdr::ScrollPolicy::Mode::Failed) return StitchResult::CaptureUnavailable;
         if (!m_capDC || !m_capBits) return StitchResult::MatchFailed;
         int w = RectWidth(m_rect);
         int h = RectHeight(m_rect);
 
-        HDC hScreen = GetDC(nullptr);
-        if (!hScreen) return StitchResult::MatchFailed;
-        const BOOL copied = BitBlt(m_capDC, 0, 0, w, h, hScreen, m_rect.left, m_rect.top, SRCCOPY);
-        const BOOL flushed = GdiFlush();
-        ReleaseDC(nullptr, hScreen);
-        if (!copied || !flushed) return StitchResult::MatchFailed;
+        m_hdrSession.Prepare(m_rect);
+        if (!m_hdrDeadline) m_hdrDeadline = GetTickCount64() + 1000;
+        // Do not overwrite the SDR part of a batch while HDR data from that
+        // same batch is queued for GPU readback.
+        if (m_hdrSession.NeedsBaseFrame()) {
+            HDC hScreen = GetDC(nullptr);
+            if (!hScreen) return StitchResult::MatchFailed;
+            const BOOL copied = BitBlt(m_capDC, 0, 0, w, h, hScreen, m_rect.left, m_rect.top, SRCCOPY);
+            const BOOL flushed = GdiFlush();
+            ReleaseDC(nullptr, hScreen);
+            if (!copied || !flushed) return StitchResult::MatchFailed;
+        }
 
         size_t cnt = static_cast<size_t>(w) * h;
         auto* raw = static_cast<uint32_t*>(m_capBits);
-        hdr::Correct(raw, m_rect);
+        const bool finishFirst = GetTickCount64() >= m_hdrDeadline;
+        const auto previous = m_hdrPolicy.mode;
+        const auto result = m_hdrSession.Correct(raw, m_rect, finishFirst);
+        const auto accepted = m_hdrPolicy.Accept(result, m_hdrSession.HasHdr());
+        if (accepted == hdr::FrameResult::Waiting) return StitchResult::CaptureWaiting;
+        if (accepted == hdr::FrameResult::Failed) {
+            StopCapture();
+            return StitchResult::CaptureUnavailable;
+        }
+        if (previous == hdr::ScrollPolicy::Mode::Starting) {
+            if (m_hdrPolicy.mode == hdr::ScrollPolicy::Mode::Hdr)
+                OutputDebugStringW(m_hdrSession.Partial() ? L"SnapTool: HDR scroll capture partially corrected with DXGI\n"
+                                                          : L"SnapTool: HDR scroll capture using DXGI\n");
+            else if (m_hdrSession.Partial())
+                OutputDebugStringW(L"SnapTool: HDR scroll unavailable, using GDI for session\n");
+        }
         for (size_t i = 0; i < cnt; ++i) {
             raw[i] |= 0xFF000000u;
         }
@@ -1190,7 +1234,8 @@ private:
     }
 
     void StartAutoScroll() {
-        if (m_autoScroll) return;
+        if (m_autoScroll || m_finishPending || m_finishing ||
+            m_hdrPolicy.mode == hdr::ScrollPolicy::Mode::Failed) return;
         m_autoScroll = true;
         m_noChangeCount = 0;
         m_autoFailCount = 0;
@@ -1234,7 +1279,8 @@ private:
     void PerformAutoScrollStep() {
         // 先抓取当前画面（承接上一次滚轮后的稳定帧）
         StitchResult res = CaptureAndStitchOnce();
-        if (res == StitchResult::MaxHeightReached) {
+        if (res == StitchResult::MaxHeightReached ||
+            res == StitchResult::CaptureWaiting || res == StitchResult::CaptureUnavailable) {
             return;
         }
         if (res == StitchResult::MatchFailed) {
@@ -1284,11 +1330,10 @@ private:
     }
 
     void FinishCopy() {
-        StopAutoScroll();
-        if (m_stitcher.Empty()) CaptureAndStitchOnce();
         auto bmp = m_stitcher.BuildBitmap();
+        if (!bmp) { FinishBitmapFailed(); return; }
         HWND owner = m_barWnd;
-        if (bmp) {
+        {
             bool ok = CopyGdipBitmapToClipboard(owner, bmp.get());
             if (!ok) {
                 // 超大图剪贴板分配失败时，引导直接保存文件
@@ -1300,13 +1345,8 @@ private:
     }
 
     void FinishSave() {
-        StopAutoScroll();
-        if (m_stitcher.Empty()) CaptureAndStitchOnce();
         auto bmp = m_stitcher.BuildBitmap();
-        if (!bmp) {
-            Close();
-            return;
-        }
+        if (!bmp) { FinishBitmapFailed(); return; }
         // 隐藏边框与预览避免干扰保存对话框
         for (int i = 0; i < 4; ++i) {
             if (m_borderWnds[i]) ShowWindow(m_borderWnds[i], SW_HIDE);
@@ -1327,15 +1367,56 @@ private:
     }
 
     void FinishPin() {
-        StopAutoScroll();
-        if (m_stitcher.Empty()) CaptureAndStitchOnce();
         auto bmp = m_stitcher.BuildBitmap();
+        if (!bmp) { FinishBitmapFailed(); return; }
         int sx = m_rect.left;
         int sy = m_rect.top;
         Close();
         if (bmp) {
             PinWindow::Create(m_hInst, std::move(bmp), sx, sy);
         }
+    }
+
+    void FinishBitmapFailed() {
+        m_statusNote=L"生成图片失败，请重试";
+        if (m_barWnd) InvalidateRect(m_barWnd,nullptr,FALSE);
+    }
+
+    void RequestFinish(BarAction act) {
+        if (m_finishing) return;
+        StopAutoScroll();
+        m_finishAction=act;
+        m_finishPending=true;
+        AdvanceFinish();
+    }
+
+    void AdvanceFinish() {
+        if (!m_finishPending || m_finishing) return;
+        // Drain an outstanding batch even with an existing stitched image.
+        // If no first frame exists, keep the action pending until one arrives.
+        auto result=StitchResult::NoChange;
+        if (m_stitcher.Empty() || !m_hdrSession.NeedsBaseFrame())
+            result=CaptureAndStitchOnce();
+        const auto disposition=FinishAfterCapture(result,m_stitcher.Empty());
+        if (disposition==FinishDisposition::Wait) {
+            m_statusNote=L"等待最后一帧...";
+            if (m_barWnd) InvalidateRect(m_barWnd,nullptr,FALSE);
+            return;
+        }
+        m_finishPending=false;
+        if (disposition==FinishDisposition::NoFrame) {
+            m_statusNote=L"暂无可用画面，请重试";
+            if (m_barWnd) InvalidateRect(m_barWnd,nullptr,FALSE);
+            return;
+        }
+        m_finishing=true;
+        switch (m_finishAction) {
+            case BarAction::Pin: FinishPin(); break;
+            case BarAction::Save: FinishSave(); break;
+            case BarAction::CopyDone: FinishCopy(); break;
+            default: break;
+        }
+        m_finishing=false;
     }
 
     void HandleBarClick(BarAction act) {
@@ -1349,9 +1430,9 @@ private:
                     StartAutoScroll();
                 }
                 break;
-            case BarAction::Pin:      FinishPin(); break;
-            case BarAction::Save:     FinishSave(); break;
-            case BarAction::CopyDone: FinishCopy(); break;
+            case BarAction::Pin:
+            case BarAction::Save:
+            case BarAction::CopyDone: RequestFinish(act); break;
             case BarAction::Cancel:   Close(); break;
         }
     }
@@ -1384,7 +1465,7 @@ private:
         if (m_stitcher.Height() > 0) {
             swprintf_s(infoBuf, L"%d×%d · %s", m_stitcher.Width(), m_stitcher.Height(), m_statusNote.c_str());
         } else {
-            swprintf_s(infoBuf, L"长截图准备中...");
+            swprintf_s(infoBuf, L"%s", m_statusNote.c_str());
         }
 
         Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
@@ -1648,26 +1729,35 @@ private:
                 return 0;
             }
 
+            case WM_DISPLAYCHANGE:
+                StopCapture();
+                return 0;
             case WM_TIMER: {
                 if (wParam == TIMER_INIT_CAPTURE) {
                     KillTimer(m_barWnd, TIMER_INIT_CAPTURE);
-                    CaptureAndStitchOnce();
-                    // 启动 80ms 定时检测，支持用户直接手动滚轮实时拼接
+                    // Start polling before executing a possible finish action.
                     SetTimer(m_barWnd, TIMER_POLL_CAPTURE, 80, nullptr);
+                    if (m_finishPending) AdvanceFinish();
+                    else if (!m_finishing) CaptureAndStitchOnce();
                     return 0;
                 }
                 if (wParam == TIMER_POLL_CAPTURE) {
+                    if (m_finishing) return 0;
                     // 按 ESC 随时取消长截图
                     if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
                         Close();
                         return 0;
                     }
-                    if (!m_autoScroll) {
+                    if (m_finishPending) {
+                        AdvanceFinish();
+                    } else if (!m_autoScroll && m_hdrPolicy.mode != hdr::ScrollPolicy::Mode::Failed) {
                         CaptureAndStitchOnce();
                     }
                     return 0;
                 }
                 if (wParam == TIMER_AUTO_SCROLL) {
+                    // KillTimer does not remove already-queued WM_TIMER messages.
+                    if (!m_autoScroll || m_finishPending || m_finishing) return 0;
                     if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
                         Close();
                         return 0;
@@ -1706,6 +1796,12 @@ private:
     HGDIOBJ m_capOld = nullptr;
     void* m_capBits = nullptr;
 
+    hdr::Session m_hdrSession;
+    hdr::ScrollPolicy m_hdrPolicy;
+    ULONGLONG m_hdrDeadline = 0;
+    bool m_finishPending = false;
+    bool m_finishing = false;
+    BarAction m_finishAction = BarAction::CopyDone;
     ScrollStitcher m_stitcher;
     std::vector<BarButton> m_barBtns;
     int m_hoverBtn = -1;

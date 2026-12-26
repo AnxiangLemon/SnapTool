@@ -238,6 +238,13 @@ inline bool CaptureVirtualScreen(ScreenCaptureData& out, HWND excludeHwnd = null
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
 
+    // Initialize duplication before the GDI snapshot, so a static desktop
+    // has time to provide its first HDR surface without recreating DXGI.
+    const RECT captureArea{out.vx, out.vy, out.vx + out.vw, out.vy + out.vh};
+    hdr::Session hdrSession;
+    hdrSession.Prepare(captureArea);
+    if (hdrSession.HasHdr()) DwmFlush();
+
     // 截取完整虚拟桌面到 32bpp 自顶向下 DIBSection
     HDC hScreenDC = GetDC(nullptr);
     if (!hScreenDC) return false;
@@ -277,7 +284,7 @@ inline bool CaptureVirtualScreen(ScreenCaptureData& out, HWND excludeHwnd = null
     // 直接确保 DIBSection 像素 Alpha 全部为 0xFF，零拷贝复用 pBits
     size_t count = static_cast<size_t>(out.vw) * out.vh;
     auto* raw = static_cast<uint32_t*>(pBits);
-    hdr::Correct(raw, {out.vx, out.vy, out.vx + out.vw, out.vy + out.vh});
+    hdr::Correct(hdrSession, raw, captureArea);
     for (size_t i = 0; i < count; ++i) {
         raw[i] |= 0xFF000000u;
     }
