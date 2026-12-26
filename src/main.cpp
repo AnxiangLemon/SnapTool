@@ -875,6 +875,89 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 // 命令行无交互端到端自测（--selftest）：验证截屏、全部标注渲染、PNG编码与贴图创建
 // ============================================================
 int RunSelfTest(HINSTANCE hInst) {
+    // HDR numeric conversion, clipped replacement and scroll backend policy.
+    {
+        const snap::hdr::Tables lut;
+        const RECT area{-2,0,2,2}, clip{-1,0,1,2};
+        uint32_t dst[]={1,2,3,4,5,6,7,8};
+        uint32_t frame[]={0,0xff000000,0,0xff000000};
+        if (snap::hdr::ApplyFrame(frame,area,{-3,0,-1,2},dst) ||
+            snap::hdr::ApplyFrame(frame,area,{0,0,0,2},dst) ||
+            snap::hdr::ApplyFrame(frame,area,clip,dst)) return 117;
+        for (unsigned i=0;i<8;++i) if (dst[i]!=i+1) return 118;
+        uint32_t previous=0;
+        for (uint16_t i=0;i<0x7c00;++i) {
+            const uint16_t gray[]={i,i,i,0};
+            const auto value=lut.pixel(gray,1.f);
+            if (value<previous || (value&0xffffffu)!=(value&255u)*0x10101u) return 119;
+            previous=value;
+        }
+        const uint16_t white[]={0x3c00,0x3c00,0x3c00,0};
+        const uint16_t scaledWhite[]={0x4000,0x4000,0x4000,0};
+        const uint16_t gray[]={0x3800,0x3800,0x3800,0};
+        const uint16_t invalid[]={0x7c00,0xfc00,0x7e00,0};
+        if (previous!=0xffffffffu || lut.pixel(white,1.f)!=0xffffffffu ||
+            lut.pixel(scaledWhite,.5f)!=0xffffffffu ||
+            lut.pixel(gray,1.f)!=0xffbcbcbcu ||
+            lut.pixel(invalid,1.f)!=0xffff0000u ||
+            snap::hdr::DecodeHalf(1)!=1.f/16777216.f) return 120;
+        const uint16_t red[]={0x3c00,0,0,0x3c00};
+        frame[2]=lut.pixel(red,1.f);
+        if (frame[2]!=0xffff0000u || !snap::hdr::ApplyFrame(frame,area,clip,dst)) return 121;
+        const uint32_t expected[]={1,0,0xff000000,4,5,frame[2],0xff000000,8};
+        for (unsigned i=0;i<8;++i) if (dst[i]!=expected[i]) return 122;
+        const uint32_t black[]={0xff000000,0xff000000,0xff000000,0xff000000};
+        if (!snap::hdr::ApplyFrame(black,area,clip,dst,false) ||
+            dst[1]!=black[0] || dst[2]!=black[1] || dst[5]!=black[2] || dst[6]!=black[3]) return 123;
+
+        using snap::hdr::FrameResult;
+        using Policy=snap::hdr::ScrollPolicy;
+        Policy policy;
+        if (snap::hdr::OnNoDesktopUpdate(false)!=FrameResult::Waiting ||
+            snap::hdr::OnNoDesktopUpdate(true)!=FrameResult::Ready) return 126;
+        if (policy.Accept(FrameResult::Waiting,true)!=FrameResult::Waiting ||
+            policy.Accept(FrameResult::Ready,true)!=FrameResult::Ready ||
+            policy.mode!=Policy::Mode::Hdr ||
+            policy.Accept(FrameResult::Waiting,true)!=FrameResult::Waiting ||
+            policy.Accept(FrameResult::Ready,true)!=FrameResult::Ready ||
+            policy.Accept(FrameResult::Failed,true)!=FrameResult::Failed ||
+            policy.mode!=Policy::Mode::Failed) return 124;
+        Policy fallback;
+        // Session may return a fully GDI-backed first frame when no HDR
+        // monitor was usable. Once established it cannot switch backends.
+        if (fallback.Accept(FrameResult::Ready,false)!=FrameResult::Ready ||
+            fallback.mode!=Policy::Mode::Gdi ||
+            fallback.Accept(FrameResult::Ready,true)!=FrameResult::Failed ||
+            fallback.mode!=Policy::Mode::Failed) return 125;
+        Policy interruptedGdi;
+        if (interruptedGdi.Accept(FrameResult::Ready,false)!=FrameResult::Ready ||
+            interruptedGdi.Accept(FrameResult::Failed,false)!=FrameResult::Failed) return 128;
+        if (snap::hdr::BlackClip(expected,area,clip)) return 129;
+        if (!snap::hdr::BlackClip(dst,area,clip)) return 130;
+        using snap::hdr::BatchDecision;
+        if (snap::hdr::DecideBatch(false,true,false,false,false)!=BatchDecision::WaitReadback ||
+            snap::hdr::DecideBatch(false,false,true,false,false)!=BatchDecision::RetryBase ||
+            snap::hdr::DecideBatch(false,true,true,true,false)!=BatchDecision::FinishPartial ||
+            snap::hdr::DecideBatch(true,true,false,true,false)!=BatchDecision::WaitReadback ||
+            snap::hdr::DecideBatch(true,true,false,true,true)!=BatchDecision::Fail ||
+            snap::hdr::DecideBatch(true,false,false,true,false)!=BatchDecision::Publish ||
+            // Monitor A has prior valid data and an outstanding copy;
+            // monitor B has no first image. Wait briefly for A, then
+            // preserve A when it completes and fall back only for B.
+            snap::hdr::DecideBatch(false,true,true,true,false,true)!=BatchDecision::WaitReadback ||
+            snap::hdr::DecideBatch(false,false,true,true,false,false)!=BatchDecision::FinishPartial ||
+            snap::hdr::DecideBatch(false,true,true,true,false,false)!=BatchDecision::FinishPartial) return 131;
+        using snap::FinishDisposition;
+        using snap::StitchResult;
+        if (snap::FinishAfterCapture(StitchResult::CaptureWaiting,true)!=FinishDisposition::Wait ||
+            snap::FinishAfterCapture(StitchResult::CaptureWaiting,false)!=FinishDisposition::Wait ||
+            snap::FinishAfterCapture(StitchResult::FirstFrame,false)!=FinishDisposition::Finish ||
+            snap::FinishAfterCapture(StitchResult::CaptureUnavailable,false)!=FinishDisposition::Finish ||
+            snap::FinishAfterCapture(StitchResult::CaptureUnavailable,true)!=FinishDisposition::NoFrame) return 132;
+        Policy changed;
+        if (changed.Accept(FrameResult::Ready,true)!=FrameResult::Ready ||
+            changed.Accept(FrameResult::Ready,false)!=FrameResult::Failed) return 127;
+    }
     if (!snap::EnsureGdiplusStarted()) return 9;
     snap::ScreenCaptureData screen;
     if (!snap::CaptureVirtualScreen(screen, nullptr)) return 10;
