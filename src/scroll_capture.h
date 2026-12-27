@@ -17,6 +17,7 @@ enum class StitchResult {
     ScrolledUp,
     MatchFailed,
     MaxHeightReached,
+    OutOfMemory,
     CaptureWaiting,
     CaptureUnavailable
 };
@@ -25,6 +26,12 @@ enum class FinishDisposition { Wait, NoFrame, Finish };
 inline FinishDisposition FinishAfterCapture(StitchResult result,bool empty) {
     if (result==StitchResult::CaptureWaiting) return FinishDisposition::Wait;
     return empty ? FinishDisposition::NoFrame : FinishDisposition::Finish;
+}
+
+// Esc 取消另存为后，等本次按键释放再允许它结束长截图。
+inline bool ShouldCancelScroll(bool escapeDown, bool& waitForRelease) {
+    if (!escapeDown) waitForRelease = false;
+    return escapeDown && !waitForRelease;
 }
 
 class ScrollStitcher {
@@ -41,22 +48,22 @@ public:
         m_stickyInitialized = false;
         m_liveY = 0;
         m_failStreak = 0;
-        std::vector<uint32_t>().swap(m_pixels);
-        std::vector<uint32_t>().swap(m_prevFrame);
-        std::vector<uint32_t>().swap(m_liveFrame);
-        std::vector<uint32_t>().swap(m_lastFailedFrame);
+        m_pixels.reset();
+        m_prevFrame.reset();
+        m_liveFrame.reset();
+        m_lastFailedFrame.reset();
     }
 
     int Width() const { return m_width; }
     int Height() const { return m_height; }
     int FrameCount() const { return m_frameCount; }
     int FailStreak() const { return m_failStreak; }
-    bool Empty() const { return m_pixels.empty() || m_width <= 0 || m_height <= 0; }
+    bool Empty() const { return !m_pixels || m_height <= 0; }
     size_t CapacityBytes() const {
-        return (m_pixels.capacity() + m_prevFrame.capacity() +
-                m_liveFrame.capacity() + m_lastFailedFrame.capacity()) * sizeof(uint32_t);
+        if (Empty()) return 0;
+        return static_cast<size_t>(m_width) * (m_height + (m_lastFailedFrame ? 3 : 2) * m_frameH) * sizeof(uint32_t);
     }
-    const std::vector<uint32_t>& Pixels() const { return m_pixels; }
+    const uint32_t* Pixels() const { return m_pixels.get(); }
 
     StitchResult AppendFrame(const uint32_t* framePixels, int w, int h, int* outDy = nullptr) {
         if (outDy) *outDy = 0;
@@ -64,10 +71,26 @@ public:
 
         if (m_frameCount == 0) {
             Reset(w, h);
+            if (h > kMaxHeight) return StitchResult::MaxHeightReached;
+            if (static_cast<size_t>(w) > SIZE_MAX / sizeof(uint32_t) / kMaxHeight)
+                return StitchResult::OutOfMemory;
+            // 只预留长图地址空间，随拼接按行提交，避免向量倍增时同时持有两份画布。
+            m_pixels.reset(static_cast<uint32_t*>(VirtualAlloc(nullptr,
+                static_cast<size_t>(w) * kMaxHeight * sizeof(uint32_t), MEM_RESERVE, PAGE_READWRITE)));
+            if (!m_pixels || !CommitRows(h)) {
+                Reset(w, h);
+                return StitchResult::OutOfMemory;
+            }
             size_t cnt = static_cast<size_t>(w) * h;
-            m_pixels.assign(framePixels, framePixels + cnt);
-            m_prevFrame.assign(framePixels, framePixels + cnt);
-            m_liveFrame = m_prevFrame;
+            m_prevFrame.reset(new(std::nothrow) uint32_t[cnt]);
+            m_liveFrame.reset(new(std::nothrow) uint32_t[cnt]);
+            if (!m_prevFrame || !m_liveFrame) {
+                Reset(w, h);
+                return StitchResult::OutOfMemory;
+            }
+            std::copy_n(framePixels, cnt, m_pixels.get());
+            std::copy_n(framePixels, cnt, m_prevFrame.get());
+            std::copy_n(framePixels, cnt, m_liveFrame.get());
             m_liveY = 0;
             m_height = h;
             m_frameCount = 1;
@@ -90,36 +113,34 @@ public:
 
         auto clearFailState = [&]() {
             m_failStreak = 0;
-            if (!m_lastFailedFrame.empty()) {
-                std::vector<uint32_t>().swap(m_lastFailedFrame);
-            }
+            m_lastFailedFrame.reset();
         };
 
         // 1. 快速检查当前画面是否与最近跟踪帧（或高水位底帧）基本无变化
-        if (ComputeFrameDiff(m_liveFrame.data(), framePixels, w, h, x0, x1) < 1.2) {
+        if (ComputeFrameDiff(m_liveFrame.get(), framePixels, w, h, x0, x1) < 1.2) {
             clearFailState();
             return StitchResult::NoChange;
         }
-        if (m_liveY != maxY && ComputeFrameDiff(m_prevFrame.data(), framePixels, w, h, x0, x1) < 1.2) {
+        if (m_liveY != maxY && ComputeFrameDiff(m_prevFrame.get(), framePixels, w, h, x0, x1) < 1.2) {
             m_liveY = maxY;
-            m_liveFrame.assign(framePixels, framePixels + cnt);
+            std::copy_n(framePixels, cnt, m_liveFrame.get());
             clearFailState();
             return StitchResult::NoChange;
         }
         // 若正处于失配状态且画面几乎静止未动，避免反复全图搜索阻塞 UI 线程
-        if (m_failStreak > 0 && m_lastFailedFrame.size() == cnt &&
-            ComputeFrameDiff(m_lastFailedFrame.data(), framePixels, w, h, x0, x1) < 1.2) {
+        if (m_failStreak > 0 && m_lastFailedFrame &&
+            ComputeFrameDiff(m_lastFailedFrame.get(), framePixels, w, h, x0, x1) < 1.2) {
             return StitchResult::MatchFailed;
         }
 
         // 2. 优先与高水位底帧（m_prevFrame）做双向垂直匹配（支持动态出现的吸顶/吸底栏回退）
         int useTop = 0;
         int useBot = 0;
-        MatchOutcome mBot = MatchFramesWithSticky(m_prevFrame.data(), framePixels, w, h, x0, x1, &useTop, &useBot);
+        MatchOutcome mBot = MatchFramesWithSticky(m_prevFrame.get(), framePixels, w, h, x0, x1, &useTop, &useBot);
 
         if (mBot.status == MatchStatus::SamePos) {
             m_liveY = maxY;
-            m_liveFrame.assign(framePixels, framePixels + cnt);
+            std::copy_n(framePixels, cnt, m_liveFrame.get());
             clearFailState();
             return StitchResult::NoChange;
         }
@@ -129,11 +150,6 @@ public:
             int yTop = useTop;
             int yBot = h - useBot;
             int scrollH = yBot - yTop;
-
-            // 更新稳定固定栏高度
-            m_stickyTop = useTop;
-            m_stickyBottom = useBot;
-            m_stickyInitialized = true;
 
             // 在重叠区中部寻找像素差异最小的接缝行，避免将上一帧底部的淡出阴影/分隔线带入长图中间
             int maxAdd = kMaxHeight - m_height;
@@ -151,7 +167,7 @@ public:
                 int midR = overlap / 2;
                 for (int r = rMin; r <= rMax; ++r) {
                     double e = ComputeRowDiff(
-                        m_prevFrame.data() + static_cast<size_t>(yTop + r + bestDy) * m_width,
+                        m_prevFrame.get() + static_cast<size_t>(yTop + r + bestDy) * m_width,
                         framePixels + static_cast<size_t>(yTop + r) * m_width,
                         x0, x1);
                     if (e + 0.15 < minRowErr ||
@@ -170,19 +186,22 @@ public:
 
             int addRows = (std::min)(bestDy, maxAdd);
             int newHeight = m_height + addRows;
-            m_pixels.resize(static_cast<size_t>(newHeight) * m_width);
+            if (!CommitRows(addRows)) return StitchResult::OutOfMemory;
+            m_stickyTop = useTop;
+            m_stickyBottom = useBot;
+            m_stickyInitialized = true;
 
             // 从接缝行开始，用当前帧更清晰的内容覆盖旧帧底部区域并一直拷贝到帧底
             int copyRows = (std::min)(h - currSeamY, newHeight - canvasSeamY);
             for (int r = 0; r < copyRows; ++r) {
                 const uint32_t* srcRow = framePixels + static_cast<size_t>(currSeamY + r) * m_width;
-                uint32_t* dstRow = m_pixels.data() + static_cast<size_t>(canvasSeamY + r) * m_width;
+                uint32_t* dstRow = m_pixels.get() + static_cast<size_t>(canvasSeamY + r) * m_width;
                 memcpy(dstRow, srcRow, static_cast<size_t>(m_width) * sizeof(uint32_t));
             }
 
             m_height = newHeight;
-            m_prevFrame.assign(framePixels, framePixels + cnt);
-            m_liveFrame = m_prevFrame;
+            std::copy_n(framePixels, cnt, m_prevFrame.get());
+            std::copy_n(framePixels, cnt, m_liveFrame.get());
             m_liveY = m_height - m_frameH;
             ++m_frameCount;
             clearFailState();
@@ -194,7 +213,7 @@ public:
         if (mBot.status == MatchStatus::Shifted && mBot.dy < 0) {
             // 用户向上回滚：仅更新实时跟踪位置，不拼接且不破坏高水位底帧与固定栏状态
             m_liveY = maxY + mBot.dy;
-            m_liveFrame.assign(framePixels, framePixels + cnt);
+            std::copy_n(framePixels, cnt, m_liveFrame.get());
             clearFailState();
             return StitchResult::ScrolledUp;
         }
@@ -203,9 +222,9 @@ public:
         if (m_liveY != maxY) {
             int lTop = 0;
             int lBot = 0;
-            MatchOutcome mLive = MatchFramesWithSticky(m_liveFrame.data(), framePixels, w, h, x0, x1, &lTop, &lBot);
+            MatchOutcome mLive = MatchFramesWithSticky(m_liveFrame.get(), framePixels, w, h, x0, x1, &lTop, &lBot);
             if (mLive.status == MatchStatus::SamePos) {
-                m_liveFrame.assign(framePixels, framePixels + cnt);
+                std::copy_n(framePixels, cnt, m_liveFrame.get());
                 clearFailState();
                 return StitchResult::NoChange;
             }
@@ -213,7 +232,7 @@ public:
                 int estY = m_liveY + mLive.dy;
                 if (estY <= maxY) {
                     m_liveY = estY;
-                    m_liveFrame.assign(framePixels, framePixels + cnt);
+                    std::copy_n(framePixels, cnt, m_liveFrame.get());
                     clearFailState();
                     return StitchResult::ScrolledUp;
                 }
@@ -225,39 +244,49 @@ public:
             int foundOffset = 0;
             if (FindFrameInCanvas(framePixels, x0, x1, &foundOffset)) {
                 m_liveY = foundOffset;
-                m_liveFrame.assign(framePixels, framePixels + cnt);
+                std::copy_n(framePixels, cnt, m_liveFrame.get());
                 clearFailState();
                 return StitchResult::ScrolledUp;
             }
         }
 
         ++m_failStreak;
-        m_lastFailedFrame.assign(framePixels, framePixels + cnt);
+        // 仅用于静止重试去重，分配失败不影响拼接结果。
+        if (!m_lastFailedFrame) m_lastFailedFrame.reset(new(std::nothrow) uint32_t[cnt]);
+        if (m_lastFailedFrame) std::copy_n(framePixels, cnt, m_lastFailedFrame.get());
         return StitchResult::MatchFailed;
     }
 
     std::unique_ptr<Gdiplus::Bitmap> BuildBitmap() const {
         if (Empty()) return nullptr;
         auto bmp = std::make_unique<Gdiplus::Bitmap>(m_width, m_height, PixelFormat32bppARGB);
-        if (bmp->GetLastStatus() != Gdiplus::Ok) return nullptr;
+        if (!bmp || bmp->GetLastStatus() != Gdiplus::Ok) return nullptr;
 
         Gdiplus::Rect rc(0, 0, m_width, m_height);
         Gdiplus::BitmapData bd = {};
-        if (bmp->LockBits(&rc, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &bd) == Gdiplus::Ok) {
-            auto* dstBase = static_cast<uint8_t*>(bd.Scan0);
-            for (int y = 0; y < m_height; ++y) {
-                auto* dstRow = reinterpret_cast<uint32_t*>(dstBase + static_cast<size_t>(y) * bd.Stride);
-                const uint32_t* srcRow = m_pixels.data() + static_cast<size_t>(y) * m_width;
-                for (int x = 0; x < m_width; ++x) {
-                    dstRow[x] = srcRow[x] | 0xFF000000u;
-                }
-            }
-            bmp->UnlockBits(&bd);
+        if (bmp->LockBits(&rc, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &bd) != Gdiplus::Ok)
+            return nullptr;
+        auto* dstBase = static_cast<uint8_t*>(bd.Scan0);
+        for (int y = 0; y < m_height; ++y) {
+            auto* dstRow = reinterpret_cast<uint32_t*>(dstBase + static_cast<ptrdiff_t>(y) * bd.Stride);
+            const uint32_t* srcRow = Pixels() + static_cast<size_t>(y) * m_width;
+            for (int x = 0; x < m_width; ++x) dstRow[x] = srcRow[x] | 0xFF000000u;
         }
+        if (bmp->UnlockBits(&bd) != Gdiplus::Ok) return nullptr;
         return bmp;
     }
 
 private:
+    struct FreeCanvas {
+        void operator()(uint32_t* ptr) const { VirtualFree(ptr, 0, MEM_RELEASE); }
+    };
+
+    bool CommitRows(int rows) {
+        return VirtualAlloc(m_pixels.get() + static_cast<size_t>(m_height) * m_width,
+                            static_cast<size_t>(rows) * m_width * sizeof(uint32_t),
+                            MEM_COMMIT, PAGE_READWRITE) != nullptr;
+    }
+
     static inline int PixelDiffRGB(uint32_t a, uint32_t b) {
         int db = static_cast<int>(a & 0xFF) - static_cast<int>(b & 0xFF);
         int dg = static_cast<int>((a >> 8) & 0xFF) - static_cast<int>((b >> 8) & 0xFF);
@@ -666,7 +695,7 @@ private:
     }
 
     bool FindFrameInCanvas(const uint32_t* curr, int x0, int x1, int* outOffset) const {
-        if (!curr || m_pixels.empty() || m_width <= 0 || m_frameH <= 0) return false;
+        if (!curr || Empty() || m_frameH <= 0) return false;
         int maxY = m_height - m_frameH;
         if (maxY <= 0) return false;
 
@@ -696,7 +725,7 @@ private:
             for (int k = 0; k < kCoarseRows; ++k) {
                 int r = rStart + ((kCoarseRows == 1) ? 0 : (k * (rSpan - 1)) / (kCoarseRows - 1));
                 const uint32_t* cr = curr + static_cast<size_t>(yTop + r) * m_width;
-                const uint32_t* mr = m_pixels.data() + static_cast<size_t>(yTop + s + r) * m_width;
+                const uint32_t* mr = Pixels() + static_cast<size_t>(yTop + s + r) * m_width;
                 for (int i = 0; i < kCoarseCols; ++i) {
                     int x = sampleX[i];
                     int d = std::abs(static_cast<int>(PixelLuma(cr[x])) - static_cast<int>(PixelLuma(mr[x])));
@@ -758,7 +787,7 @@ private:
             for (int k = 0; k < rowsToCheck; ++k) {
                 int r = rStart + ((rowsToCheck == 1) ? 0 : (k * (rSpan - 1)) / (rowsToCheck - 1));
                 const uint32_t* cr = curr + static_cast<size_t>(yTop + r) * m_width;
-                const uint32_t* mr = m_pixels.data() + static_cast<size_t>(yTop + s + r) * m_width;
+                const uint32_t* mr = Pixels() + static_cast<size_t>(yTop + s + r) * m_width;
                 for (int x = x0; x < x1; x += xStep) {
                     int d = PixelDiffRGB(cr[x], mr[x]);
                     errSum += static_cast<uint64_t>(d < 60 ? d : 60);
@@ -829,11 +858,60 @@ private:
     bool m_stickyInitialized = false;
     int m_liveY = 0;
     int m_failStreak = 0;
-    std::vector<uint32_t> m_pixels;
-    std::vector<uint32_t> m_prevFrame;
-    std::vector<uint32_t> m_liveFrame;
-    std::vector<uint32_t> m_lastFailedFrame;
+    std::unique_ptr<uint32_t[], FreeCanvas> m_pixels;
+    std::unique_ptr<uint32_t[]> m_prevFrame, m_liveFrame, m_lastFailedFrame;
 };
+
+struct ScrollLayout {
+    RECT bar{};
+    RECT preview{};
+    float scale = 1.0f;
+};
+
+// 选区、工作区及返回值统一使用屏幕坐标，允许副屏位于主屏左侧或上方。
+inline ScrollLayout LayoutScrollWindows(RECT sel, RECT work, float dpiScale) {
+    ScrollLayout layout;
+    InflateRect(&work, -8, -8);
+    if (IsRectEmpty(&work)) return layout;
+    // 先压缩左侧状态区，五个按钮和状态提示仍放不下时才一起等比缩小。
+    const float scale = (std::min)({dpiScale, RectWidth(work) / 480.f, RectHeight(work) / 42.f});
+    layout.scale = scale;
+    const LONG w = (std::min)(RectWidth(work), static_cast<int>(640 * scale));
+    const LONG h = static_cast<LONG>(42 * scale);
+    const LONG margin = static_cast<LONG>(10 * scale);
+    LONG x = (sel.left + sel.right - w) / 2;
+    LONG y = sel.bottom + margin;
+    if (y + h > work.bottom) {
+        y = sel.top - margin - h;
+        if (y < work.top) {
+            y = work.bottom - h;
+            if (sel.right + margin + w <= work.right) x = sel.right + margin;
+            else if (sel.left - margin - w >= work.left) x = sel.left - margin - w;
+        }
+    }
+    x = std::clamp(x, work.left, work.right - w);
+    y = std::clamp(y, work.top, work.bottom - h);
+    layout.bar = {x, y, x + w, y + h};
+
+    // 预览先换边，再尝试上下避开操作栏。位置都不够时只保留操作栏。
+    const LONG gap = static_cast<LONG>(12 * scale);
+    const LONG pw = static_cast<LONG>(160 * scale);
+    const LONG ph = (std::max)(pw, (std::min)(sel.bottom - sel.top, static_cast<LONG>(RectHeight(work) * .72f)));
+    if (ph > RectHeight(work)) return layout;
+    const LONG top = std::clamp(sel.top, work.top, work.bottom - ph);
+    for (LONG py : {top, y - gap - ph, y + h + gap}) {
+        if (py < work.top || py + ph > work.bottom) continue;
+        for (LONG px : {sel.right + gap, sel.left - gap - pw}) {
+            if (px < work.left || px + pw > work.right) continue;
+            RECT preview{px, py, px + pw, py + ph}, overlap{};
+            if (!IntersectRect(&overlap, &preview, &layout.bar)) {
+                layout.preview = preview;
+                return layout;
+            }
+        }
+    }
+    return layout;
+}
 
 // ============================================================
 // 长截图实时采集会话：
@@ -864,10 +942,18 @@ public:
         if (!EnsureGdiplusStarted()) return false;
         int w = RectWidth(screenRect);
         int h = RectHeight(screenRect);
-        if (w < 32 || h < 32) return false;
+        if (w < 32 || h < 32 || h > ScrollStitcher::kMaxHeight) return false;
+
+        HMONITOR monitor = MonitorFromRect(&screenRect, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = {};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(monitor, &mi)) return false;
+        float dpi = GetDpiScaleForMonitor(monitor);
+        auto layout = LayoutScrollWindows(screenRect, mi.rcWork, dpi > 0 ? dpi : scale);
+        if (IsRectEmpty(&layout.bar)) return false;
 
         m_rect = screenRect;
-        m_scale = (scale > 0.5f) ? scale : 1.0f;
+        m_scale = layout.scale;
         m_autoScroll = false;
         m_noChangeCount = 0;
         m_autoFailCount = 0;
@@ -884,15 +970,18 @@ public:
         }
 
         CreateBorderWindows();
-        CreateControlBar();
+        CreateControlBar(layout.bar);
         if (!m_barWnd) {
             Close();
             return false;
         }
-        CreatePreviewWindow();
+        if (!IsRectEmpty(&layout.preview)) CreatePreviewWindow(layout.preview);
 
         // 延迟 80ms 抓首帧，确保原截图遮罩窗口已完全消失
-        SetTimer(m_barWnd, TIMER_INIT_CAPTURE, 80, nullptr);
+        if (!SetTimer(m_barWnd, TIMER_INIT_CAPTURE, 80, nullptr)) {
+            Close();
+            return false;
+        }
         return true;
     }
 
@@ -928,6 +1017,7 @@ public:
         m_hdrDeadline = 0;
         m_finishPending = false;
         m_finishing = false;
+        m_waitForEscapeRelease = false;
         m_stitcher.Reset(0, 0);
         std::vector<BarButton>().swap(m_barBtns);
         std::wstring().swap(m_statusNote);
@@ -995,7 +1085,12 @@ private:
     bool InitCaptureBuffer(int w, int h) {
         FreeCaptureBuffer();
         HDC hScreen = GetDC(nullptr);
+        if (!hScreen) return false;
         m_capDC = CreateCompatibleDC(hScreen);
+        if (!m_capDC) {
+            ReleaseDC(nullptr, hScreen);
+            return false;
+        }
 
         BITMAPINFO bmi = {};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -1008,11 +1103,11 @@ private:
         m_capBits = nullptr;
         m_capBmp = CreateDIBSection(hScreen, &bmi, DIB_RGB_COLORS, &m_capBits, nullptr, 0);
         ReleaseDC(nullptr, hScreen);
-        if (!m_capBmp || !m_capBits) {
+        if (m_capBmp && m_capBits) m_capOld = SelectObject(m_capDC, m_capBmp);
+        if (!m_capOld) {
             FreeCaptureBuffer();
             return false;
         }
-        m_capOld = SelectObject(m_capDC, m_capBmp);
         return true;
     }
 
@@ -1053,71 +1148,27 @@ private:
         }
     }
 
-    void CreateControlBar() {
-        HMONITOR hMon = MonitorFromRect(&m_rect, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi = {};
-        mi.cbSize = sizeof(mi);
-        GetMonitorInfoW(hMon, &mi);
-
-        int barH = static_cast<int>(42 * m_scale);
-        int barW = static_cast<int>(640 * m_scale);
-        int maxBarW = RectWidth(mi.rcWork) - 16;
-        if (maxBarW > 320) barW = (std::min)(barW, maxBarW);
-
-        int margin = static_cast<int>(10 * m_scale);
-        int bx = (m_rect.left + m_rect.right - barW) / 2;
-        bx = (std::max)(static_cast<int>(mi.rcWork.left) + 8,
-                        (std::min)(bx, static_cast<int>(mi.rcWork.right) - barW - 8));
-
-        int by = m_rect.bottom + margin;
-        if (by + barH + 8 > mi.rcWork.bottom) {
-            by = m_rect.top - margin - barH;
-            if (by < mi.rcWork.top + 8) {
-                by = mi.rcWork.bottom - barH - 12;
-            }
-        }
-
-        m_barW = barW;
-        m_barH = barH;
+    void CreateControlBar(const RECT& bar) {
+        m_barW = RectWidth(bar);
+        m_barH = RectHeight(bar);
         LayoutBarButtons();
         m_barWnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             kBarClass, L"SnapToolScrollBar",
             WS_POPUP | WS_VISIBLE,
-            bx, by, barW, barH,
+            bar.left, bar.top, m_barW, m_barH,
             nullptr, nullptr, m_hInst, this);
         ExcludeWindowFromCapture(m_barWnd);
     }
 
-    void CreatePreviewWindow() {
-        HMONITOR hMon = MonitorFromRect(&m_rect, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi = {};
-        mi.cbSize = sizeof(mi);
-        GetMonitorInfoW(hMon, &mi);
-
-        int gap = static_cast<int>(12 * m_scale);
-        int pw = static_cast<int>(160 * m_scale);
-        int ph = (std::min)(RectHeight(m_rect), static_cast<int>(RectHeight(mi.rcWork) * 0.72f));
-        ph = (std::max)(static_cast<int>(160 * m_scale), ph);
-
-        int px = m_rect.right + gap;
-        if (px + pw + 8 > mi.rcWork.right) {
-            px = m_rect.left - gap - pw;
-            if (px < mi.rcWork.left + 8) {
-                // 屏幕两侧空间都不足时，不显示侧边预览窗以免遮挡选区
-                return;
-            }
-        }
-        int py = (std::max)(static_cast<int>(mi.rcWork.top) + 8,
-                            (std::min)(static_cast<int>(m_rect.top), static_cast<int>(mi.rcWork.bottom) - ph - 8));
-
-        m_previewW = pw;
-        m_previewH = ph;
+    void CreatePreviewWindow(const RECT& preview) {
+        m_previewW = RectWidth(preview);
+        m_previewH = RectHeight(preview);
         m_previewWnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             kPreviewClass, L"SnapToolScrollPreview",
             WS_POPUP | WS_VISIBLE,
-            px, py, pw, ph,
+            preview.left, preview.top, m_previewW, m_previewH,
             nullptr, nullptr, m_hInst, this);
         ExcludeWindowFromCapture(m_previewWnd);
     }
@@ -1150,11 +1201,12 @@ private:
         m_statusAreaRight = rx - static_cast<int>(4 * m_scale);
     }
 
-    void StopCapture() {
+    void StopCapture(const wchar_t* reason = nullptr) {
         StopAutoScroll();
         m_hdrPolicy.mode = hdr::ScrollPolicy::Mode::Failed;
         m_hdrSession.Reset();
-        m_statusNote = m_stitcher.Empty() ? L"捕获失败，请重新开始" : L"HDR 捕获已中断，请保存或重新开始";
+        FreeCaptureBuffer();
+        m_statusNote = reason ? reason : (m_stitcher.Empty() ? L"捕获失败，请重新开始" : L"捕获已中断，请保存或重新开始");
         if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
         // Leave polling alive so Escape and a pending finish remain usable.
     }
@@ -1218,6 +1270,9 @@ private:
             m_autoFailCount = 0;
             m_statusNote = m_autoScroll ? L"自动滚动中..." : L"请向下滚动继续拼接";
             if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
+        } else if (res == StitchResult::OutOfMemory) {
+            StopCapture(m_stitcher.Empty() ? L"内存不足，请缩小选区" : L"内存不足，请保存已有长图");
+            return StitchResult::CaptureUnavailable;
         } else if (res == StitchResult::MaxHeightReached) {
             StopAutoScroll();
             m_statusNote = L"已达上限，请保存/复制";
@@ -1329,24 +1384,7 @@ private:
         SendWheelNotches(-m_autoWheelNotches);
     }
 
-    void FinishCopy() {
-        auto bmp = m_stitcher.BuildBitmap();
-        if (!bmp) { FinishBitmapFailed(); return; }
-        HWND owner = m_barWnd;
-        {
-            bool ok = CopyGdipBitmapToClipboard(owner, bmp.get());
-            if (!ok) {
-                // 超大图剪贴板分配失败时，引导直接保存文件
-                SetWindowPos(m_barWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-                SaveGdipBitmapWithDialog(owner, bmp.get());
-            }
-        }
-        Close();
-    }
-
-    void FinishSave() {
-        auto bmp = m_stitcher.BuildBitmap();
-        if (!bmp) { FinishBitmapFailed(); return; }
+    bool SaveImage(Gdiplus::Bitmap* bmp) {
         // 隐藏边框与预览避免干扰保存对话框
         for (int i = 0; i < 4; ++i) {
             if (m_borderWnds[i]) ShowWindow(m_borderWnds[i], SW_HIDE);
@@ -1354,36 +1392,20 @@ private:
         if (m_previewWnd) ShowWindow(m_previewWnd, SW_HIDE);
         SetWindowPos(m_barWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
 
-        bool saved = SaveGdipBitmapWithDialog(m_barWnd, bmp.get());
-        if (saved) {
-            Close();
-        } else {
+        bool saved = SaveGdipBitmapWithDialog(m_barWnd, bmp);
+        if (!saved && IsActive()) {
+            m_waitForEscapeRelease = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
             for (int i = 0; i < 4; ++i) {
                 if (m_borderWnds[i]) ShowWindow(m_borderWnds[i], SW_SHOWNA);
             }
             if (m_previewWnd) ShowWindow(m_previewWnd, SW_SHOWNA);
             SetWindowPos(m_barWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
-    }
-
-    void FinishPin() {
-        auto bmp = m_stitcher.BuildBitmap();
-        if (!bmp) { FinishBitmapFailed(); return; }
-        int sx = m_rect.left;
-        int sy = m_rect.top;
-        Close();
-        if (bmp) {
-            PinWindow::Create(m_hInst, std::move(bmp), sx, sy);
-        }
-    }
-
-    void FinishBitmapFailed() {
-        m_statusNote=L"生成图片失败，请重试";
-        if (m_barWnd) InvalidateRect(m_barWnd,nullptr,FALSE);
+        return saved;
     }
 
     void RequestFinish(BarAction act) {
-        if (m_finishing) return;
+        if (m_finishing || IsSaveDialogOpen()) return;
         StopAutoScroll();
         m_finishAction=act;
         m_finishPending=true;
@@ -1405,21 +1427,36 @@ private:
         }
         m_finishPending=false;
         if (disposition==FinishDisposition::NoFrame) {
+            if (result == StitchResult::CaptureUnavailable) return;
             m_statusNote=L"暂无可用画面，请重试";
             if (m_barWnd) InvalidateRect(m_barWnd,nullptr,FALSE);
             return;
         }
-        m_finishing=true;
-        switch (m_finishAction) {
-            case BarAction::Pin: FinishPin(); break;
-            case BarAction::Save: FinishSave(); break;
-            case BarAction::CopyDone: FinishCopy(); break;
-            default: break;
+        m_finishing = true;
+        auto bmp = m_stitcher.BuildBitmap();
+        const wchar_t* error = nullptr;
+        if (!bmp) {
+            error = L"生成图片失败，请重试";
+        } else if (m_finishAction == BarAction::Pin) {
+            if (!PinWindow::Create(m_hInst, std::move(bmp), m_rect.left, m_rect.top))
+                error = L"贴图失败，请重试";
+        } else if (m_finishAction == BarAction::Save || !CopyGdipBitmapToClipboard(m_barWnd, bmp.get())) {
+            // 复制失败复用另存为流程。取消或写入失败仍保留整张长图。
+            if (!SaveImage(bmp.get()))
+                error = m_finishAction == BarAction::Save ? L"未保存，可重试" : L"复制失败，可重试或保存";
         }
-        m_finishing=false;
+        m_finishing = false;
+        if (!error) {
+            Close();
+        } else if (IsActive() && m_hdrPolicy.mode != hdr::ScrollPolicy::Mode::Failed) {
+            // 如果另存期间显示布局变化，保留 StopCapture 给出的中断原因。
+            m_statusNote = error;
+            InvalidateRect(m_barWnd, nullptr, FALSE);
+        }
     }
 
     void HandleBarClick(BarAction act) {
+        if (m_finishing) return;
         switch (act) {
             case BarAction::ToggleAuto:
                 if (m_autoScroll) {
@@ -1437,11 +1474,22 @@ private:
         }
     }
 
-    void PaintControlBar(HDC hdc) {
+    void PaintBuffered(HDC hdc, int w, int h, bool preview) {
         HDC memDC = CreateCompatibleDC(hdc);
-        HBITMAP memBmp = CreateCompatibleBitmap(hdc, m_barW, m_barH);
-        HGDIOBJ old = SelectObject(memDC, memBmp);
+        HBITMAP memBmp = memDC ? CreateCompatibleBitmap(hdc, w, h) : nullptr;
+        HGDIOBJ old = memBmp ? SelectObject(memDC, memBmp) : nullptr;
+        HDC target = old ? memDC : hdc;
+        if (preview) PaintPreview(target);
+        else PaintControlBar(target);
+        if (old) {
+            BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+            SelectObject(memDC, old);
+        }
+        if (memBmp) DeleteObject(memBmp);
+        if (memDC) DeleteDC(memDC);
+    }
 
+    void PaintControlBar(HDC memDC) {
         Gdiplus::Graphics g(memDC);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
@@ -1462,7 +1510,7 @@ private:
         g.FillEllipse(&dotBr, dotX - dotR, dotY - dotR, dotR * 2, dotR * 2);
 
         wchar_t infoBuf[128] = {};
-        if (m_stitcher.Height() > 0) {
+        if (m_stitcher.Height() > 0 && m_statusAreaRight >= 210 * m_scale) {
             swprintf_s(infoBuf, L"%d×%d · %s", m_stitcher.Width(), m_stitcher.Height(), m_statusNote.c_str());
         } else {
             swprintf_s(infoBuf, L"%s", m_statusNote.c_str());
@@ -1516,18 +1564,9 @@ private:
                                         static_cast<float>(RectWidth(b.rect)), static_cast<float>(RectHeight(b.rect))),
                          &sfCenter, &tbr);
         }
-
-        BitBlt(hdc, 0, 0, m_barW, m_barH, memDC, 0, 0, SRCCOPY);
-        SelectObject(memDC, old);
-        DeleteObject(memBmp);
-        DeleteDC(memDC);
     }
 
-    void PaintPreview(HDC hdc) {
-        HDC memDC = CreateCompatibleDC(hdc);
-        HBITMAP memBmp = CreateCompatibleBitmap(hdc, m_previewW, m_previewH);
-        HGDIOBJ old = SelectObject(memDC, memBmp);
-
+    void PaintPreview(HDC memDC) {
         Gdiplus::Graphics g(memDC);
         g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
         Gdiplus::SolidBrush bg(Gdiplus::Color(255, 20, 24, 34));
@@ -1577,17 +1616,12 @@ private:
             StretchDIBits(memDC,
                           pad, headerH + pad, drawW, drawH,
                           0, 0, sw, srcH,
-                          m_stitcher.Pixels().data() + static_cast<size_t>(srcY) * sw,
+                          m_stitcher.Pixels() + static_cast<size_t>(srcY) * sw,
                           &bmi, DIB_RGB_COLORS, SRCCOPY);
         }
 
         Gdiplus::Pen bd(Gdiplus::Color(255, 56, 189, 248), 1.2f);
         g.DrawRectangle(&bd, 0.5f, 0.5f, static_cast<float>(m_previewW - 1), static_cast<float>(m_previewH - 1));
-
-        BitBlt(hdc, 0, 0, m_previewW, m_previewH, memDC, 0, 0, SRCCOPY);
-        SelectObject(memDC, old);
-        DeleteObject(memBmp);
-        DeleteDC(memDC);
     }
 
     static LRESULT CALLBACK BorderWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1632,7 +1666,7 @@ private:
         if (msg == WM_PAINT && self) {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
-            self->PaintPreview(hdc);
+            self->PaintBuffered(hdc, self->m_previewW, self->m_previewH, true);
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -1664,7 +1698,7 @@ private:
             case WM_PAINT: {
                 PAINTSTRUCT ps;
                 HDC hdc = BeginPaint(m_barWnd, &ps);
-                PaintControlBar(hdc);
+                PaintBuffered(hdc, m_barW, m_barH, false);
                 EndPaint(m_barWnd, &ps);
                 return 0;
             }
@@ -1729,10 +1763,14 @@ private:
                 return 0;
             }
 
+            case WM_CLOSE:
+                if (!m_finishing) Close();
+                return 0;
             case WM_DISPLAYCHANGE:
                 StopCapture();
                 return 0;
             case WM_TIMER: {
+                if (IsSaveDialogOpen()) return 0;
                 if (wParam == TIMER_INIT_CAPTURE) {
                     KillTimer(m_barWnd, TIMER_INIT_CAPTURE);
                     // Start polling before executing a possible finish action.
@@ -1741,28 +1779,21 @@ private:
                     else if (!m_finishing) CaptureAndStitchOnce();
                     return 0;
                 }
-                if (wParam == TIMER_POLL_CAPTURE) {
+                if (wParam == TIMER_POLL_CAPTURE || wParam == TIMER_AUTO_SCROLL) {
                     if (m_finishing) return 0;
-                    // 按 ESC 随时取消长截图
-                    if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
+                    // KillTimer 不会撤回已有的自动滚动消息。
+                    if (wParam == TIMER_AUTO_SCROLL && (!m_autoScroll || m_finishPending)) return 0;
+                    if (ShouldCancelScroll((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0, m_waitForEscapeRelease)) {
                         Close();
                         return 0;
                     }
-                    if (m_finishPending) {
+                    if (wParam == TIMER_AUTO_SCROLL) {
+                        PerformAutoScrollStep();
+                    } else if (m_finishPending) {
                         AdvanceFinish();
                     } else if (!m_autoScroll && m_hdrPolicy.mode != hdr::ScrollPolicy::Mode::Failed) {
                         CaptureAndStitchOnce();
                     }
-                    return 0;
-                }
-                if (wParam == TIMER_AUTO_SCROLL) {
-                    // KillTimer does not remove already-queued WM_TIMER messages.
-                    if (!m_autoScroll || m_finishPending || m_finishing) return 0;
-                    if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
-                        Close();
-                        return 0;
-                    }
-                    PerformAutoScrollStep();
                     return 0;
                 }
                 if (wParam == TIMER_FLASH) {
@@ -1801,6 +1832,7 @@ private:
     ULONGLONG m_hdrDeadline = 0;
     bool m_finishPending = false;
     bool m_finishing = false;
+    bool m_waitForEscapeRelease = false;
     BarAction m_finishAction = BarAction::CopyDone;
     ScrollStitcher m_stitcher;
     std::vector<BarButton> m_barBtns;

@@ -38,7 +38,7 @@ struct WinRtApi {
     static const WinRtApi& Get() {
         static WinRtApi api = []() {
             WinRtApi a;
-            a.hCombase = LoadLibraryW(L"combase.dll");
+            a.hCombase = LoadLibraryExW(L"combase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
             if (!a.hCombase) return a;
             a.RoInitialize                 = reinterpret_cast<FnRoInitialize>(reinterpret_cast<void*>(GetProcAddress(a.hCombase, "RoInitialize")));
             a.RoUninitialize               = reinterpret_cast<FnRoUninitialize>(reinterpret_cast<void*>(GetProcAddress(a.hCombase, "RoUninitialize")));
@@ -185,12 +185,26 @@ inline std::wstring CleanOcrLine(const std::wstring& line) {
 }
 
 struct OcrTaskData {
-    std::vector<uint8_t> bgra;
+    LONG refs = 1;
+    std::unique_ptr<BYTE[]> bgra;
     UINT width = 0;
     UINT height = 0;
     std::wstring text;
     bool ok = false;
+
+    OcrTaskData* Share() {
+        InterlockedIncrement(&refs);
+        return this;
+    }
 };
+
+// 调用方和识别线程各持有一份引用。超时只释放调用方的引用，不中断 WinRT。
+struct ReleaseOcrTask {
+    void operator()(OcrTaskData* task) const {
+        if (!InterlockedDecrement(&task->refs)) delete task;
+    }
+};
+using OcrTaskRef = std::unique_ptr<OcrTaskData, ReleaseOcrTask>;
 
 struct RoInitGuard {
     const WinRtApi& api;
@@ -211,7 +225,7 @@ struct RoInitGuard {
 };
 
 inline DWORD WINAPI OcrWorkerThread(LPVOID param) {
-    auto* data = static_cast<OcrTaskData*>(param);
+    OcrTaskRef data(static_cast<OcrTaskData*>(param));
     const auto& api = WinRtApi::Get();
     RoInitGuard roGuard(api);
     if (!roGuard.ok) return 1;
@@ -231,12 +245,12 @@ inline DWORD WINAPI OcrWorkerThread(LPVOID param) {
         return 4;
     }
 
-    UINT32 byteLen = static_cast<UINT32>(data->bgra.size());
+    UINT32 byteLen = data->width * data->height * 4;
     ComPtr<IWinRtBuffer> buf;
     if (FAILED(bufFactory->Create(byteLen, buf.Put())) || !buf) {
         return 5;
     }
-    buf->put_Length(byteLen);
+    if (FAILED(buf->put_Length(byteLen))) return 5;
 
     ComPtr<IWinRtBufferByteAccess> byteAccess;
     if (FAILED(buf->QueryInterface(kIidBufferByteAccess, byteAccess.PutVoid())) || !byteAccess) {
@@ -246,7 +260,8 @@ inline DWORD WINAPI OcrWorkerThread(LPVOID param) {
     if (FAILED(byteAccess->Buffer(&dstPtr)) || !dstPtr) {
         return 7;
     }
-    memcpy(dstPtr, data->bgra.data(), byteLen);
+    memcpy(dstPtr, data->bgra.get(), byteLen);
+    data->bgra.reset();
 
     ComPtr<IWinRtSoftwareBitmapStatics> bmpStatics;
     if (FAILED(GetFactory(L"Windows.Graphics.Imaging.SoftwareBitmap", kIidSoftwareBitmapStatics, bmpStatics.PutVoid()))) {
@@ -312,9 +327,8 @@ inline DWORD WINAPI OcrWorkerThread(LPVOID param) {
     return 0;
 }
 
-inline DWORD WINAPI ProbeOcrThread(LPVOID param) {
-    auto* available = static_cast<bool*>(param);
-    *available = false;
+// 用线程退出码传回最长边，不向可能已经超时的调用方回写。
+inline DWORD WINAPI ProbeOcrThread(LPVOID) {
     const auto& api = WinRtApi::Get();
     RoInitGuard roGuard(api);
     if (!roGuard.ok) return 0;
@@ -322,32 +336,40 @@ inline DWORD WINAPI ProbeOcrThread(LPVOID param) {
     ComPtr<IWinRtOcrEngineStatics> ocrStatics;
     if (SUCCEEDED(GetFactory(L"Windows.Media.Ocr.OcrEngine", kIidOcrEngineStatics, ocrStatics.PutVoid())) && ocrStatics) {
         ComPtr<IWinRtOcrEngine> engine;
-        if (SUCCEEDED(ocrStatics->TryCreateFromUserProfileLanguages(engine.Put())) && engine) {
-            *available = true;
-        }
+        UINT32 limit = 0;
+        if (SUCCEEDED(ocrStatics->TryCreateFromUserProfileLanguages(engine.Put())) && engine &&
+            SUCCEEDED(ocrStatics->get_MaxImageDimension(&limit))) return limit;
     }
     return 0;
 }
 
+inline UINT MaxOcrDimension() {
+    static const DWORD limit = []() -> DWORD {
+        if (!WinRtApi::Get().loaded) return 0;
+        HANDLE thread = CreateThread(nullptr, 0, ProbeOcrThread, nullptr, 0, nullptr);
+        if (!thread) return 0;
+        DWORD result = 0;
+        if (WaitForSingleObject(thread, 3000) == WAIT_OBJECT_0) GetExitCodeThread(thread, &result);
+        CloseHandle(thread);
+        return result;
+    }();
+    return limit;
+}
+
+// 小图最多放大两倍，长图仅缩放 OCR 专用副本，两个方向共用同一比例。
+inline void FitOcrSize(UINT& w, UINT& h, UINT limit) {
+    const UINT edge = (std::max)(w, h);
+    const UINT target = (std::min)(limit, (w < 120 || h < 48) ? edge * 2 : edge);
+    if (edge != target) {
+        w = (std::max)(1, MulDiv(w, target, edge));
+        h = (std::max)(1, MulDiv(h, target, edge));
+    }
+}
+
 } // namespace ocr_detail
 
-// 运行时探测当前系统是否支持原生 OCR（结果缓存，Win7/Server 返回 false 且零报错）
 inline bool IsNativeOcrAvailable() {
-    static bool s_probed = false;
-    static bool s_available = false;
-    if (!s_probed) {
-        s_probed = true;
-        if (ocr_detail::WinRtApi::Get().loaded) {
-            bool avail = false;
-            HANDLE hThread = CreateThread(nullptr, 0, ocr_detail::ProbeOcrThread, &avail, 0, nullptr);
-            if (hThread) {
-                WaitForSingleObject(hThread, 3000);
-                CloseHandle(hThread);
-                s_available = avail;
-            }
-        }
-    }
-    return s_available;
+    return ocr_detail::MaxOcrDimension() != 0;
 }
 
 // 识别 GDI+ 位图中的文字（若图片过小会自动适度放大提升识别率）
@@ -359,51 +381,46 @@ inline bool RecognizeBitmapText(Gdiplus::Bitmap* bmp, std::wstring& outText) {
     UINT origH = bmp->GetHeight();
     if (origW == 0 || origH == 0) return false;
 
-    // 过小截图（如单行小字）放大 2x 显著提升 Windows OCR 识别准确率
     UINT w = origW;
     UINT h = origH;
-    std::unique_ptr<Gdiplus::Bitmap> scaled;
-    Gdiplus::Bitmap* srcBmp = bmp;
-    if (origW < 120 || origH < 48) {
-        w = (std::min)(origW * 2, 4096u);
-        h = (std::min)(origH * 2, 4096u);
-        scaled = std::make_unique<Gdiplus::Bitmap>(static_cast<INT>(w), static_cast<INT>(h), PixelFormat32bppARGB);
-        if (scaled && scaled->GetLastStatus() == Gdiplus::Ok) {
-            Gdiplus::Graphics g(scaled.get());
-            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-            g.DrawImage(bmp, 0, 0, static_cast<INT>(w), static_cast<INT>(h));
-            srcBmp = scaled.get();
-        } else {
-            w = origW;
-            h = origH;
+    ocr_detail::FitOcrSize(w, h, ocr_detail::MaxOcrDimension());
+    if (w > INT32_MAX / 4 || uint64_t(w) * h > UINT32_MAX / 4) return false;
+    ocr_detail::OcrTaskRef task(new(std::nothrow) ocr_detail::OcrTaskData);
+    if (!task) return false;
+    task->width = w;
+    task->height = h;
+    task->bgra.reset(new(std::nothrow) BYTE[w * h * 4]);
+    if (!task->bgra) return false;
+    if (w != origW || h != origH) {
+        // 直接写入任务缓冲区，避免大图缩放后再分配一张等大的中间位图。
+        Gdiplus::Bitmap scaled(w, h, w * 4, PixelFormat32bppPARGB, task->bgra.get());
+        if (scaled.GetLastStatus() != Gdiplus::Ok) return false;
+        Gdiplus::Graphics g(&scaled);
+        if (g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy) != Gdiplus::Ok) return false;
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        if (g.DrawImage(bmp, 0, 0, static_cast<INT>(w), static_cast<INT>(h)) != Gdiplus::Ok) return false;
+    } else {
+        Gdiplus::Rect rc(0, 0, static_cast<INT>(w), static_cast<INT>(h));
+        Gdiplus::BitmapData bd = {};
+        if (bmp->LockBits(&rc, Gdiplus::ImageLockModeRead, PixelFormat32bppPARGB, &bd) != Gdiplus::Ok) return false;
+        const auto* srcBase = static_cast<const uint8_t*>(bd.Scan0);
+        for (UINT y = 0; y < h; ++y) {
+            memcpy(task->bgra.get() + static_cast<size_t>(y) * w * 4,
+                   srcBase + static_cast<ptrdiff_t>(y) * bd.Stride, static_cast<size_t>(w) * 4);
         }
+        if (bmp->UnlockBits(&bd) != Gdiplus::Ok) return false;
     }
 
-    Gdiplus::Rect rc(0, 0, static_cast<INT>(w), static_cast<INT>(h));
-    Gdiplus::BitmapData bd = {};
-    if (srcBmp->LockBits(&rc, Gdiplus::ImageLockModeRead, PixelFormat32bppPARGB, &bd) != Gdiplus::Ok) {
+    HANDLE hThread = CreateThread(nullptr, 0, ocr_detail::OcrWorkerThread, task->Share(), 0, nullptr);
+    if (!hThread) {
+        ocr_detail::ReleaseOcrTask{}(task.get());
         return false;
     }
-
-    ocr_detail::OcrTaskData task;
-    task.width = w;
-    task.height = h;
-    task.bgra.resize(static_cast<size_t>(w) * h * 4);
-    const auto* srcBase = static_cast<const uint8_t*>(bd.Scan0);
-    for (UINT y = 0; y < h; ++y) {
-        memcpy(task.bgra.data() + static_cast<size_t>(y) * w * 4,
-               srcBase + static_cast<size_t>(y) * bd.Stride,
-               static_cast<size_t>(w) * 4);
-    }
-    srcBmp->UnlockBits(&bd);
-
-    HANDLE hThread = CreateThread(nullptr, 0, ocr_detail::OcrWorkerThread, &task, 0, nullptr);
-    if (!hThread) return false;
     DWORD waitRes = WaitForSingleObject(hThread, 10000);
     CloseHandle(hThread);
-    if (waitRes != WAIT_OBJECT_0 || !task.ok) return false;
+    if (waitRes != WAIT_OBJECT_0 || !task->ok) return false;
 
-    outText = std::move(task.text);
+    outText = std::move(task->text);
     return true;
 }
 

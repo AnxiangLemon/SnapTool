@@ -242,25 +242,6 @@ bool ParseHotkeyIni(const wchar_t* str, HotkeySpec& out) {
 // ============================================================
 // 配置与开机自启
 // ============================================================
-std::wstring GetConfigPath() {
-    wchar_t base[MAX_PATH] = {};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, base)) && base[0] != L'\0') {
-        std::wstring dir = std::wstring(base) + L"\\SnapTool";
-        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-        return dir + L"\\config.ini";
-    }
-    // 回退到程序同目录，避免无路径前缀时 WritePrivateProfileStringW 写入 Windows 目录失败
-    wchar_t exePath[MAX_PATH] = {};
-    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
-        std::wstring p(exePath);
-        size_t pos = p.find_last_of(L"\\/");
-        if (pos != std::wstring::npos) {
-            return p.substr(0, pos + 1) + L"SnapTool.ini";
-        }
-    }
-    return L".\\SnapTool.ini";
-}
-
 void LoadConfig() {
     wchar_t key[64] = {};
     GetPrivateProfileStringW(L"Settings", L"Hotkey", L"ctrl_alt_a", key, _countof(key), g_configPath.c_str());
@@ -289,9 +270,20 @@ bool IsAutoStartEnabled() {
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunRegKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) return false;
     wchar_t val[MAX_PATH * 2] = {};
     DWORD sz = sizeof(val);
-    bool exists = (RegQueryValueExW(hKey, kRunRegValue, nullptr, nullptr, reinterpret_cast<BYTE*>(val), &sz) == ERROR_SUCCESS);
+    DWORD type = 0;
+    LONG status = RegQueryValueExW(hKey, kRunRegValue, nullptr, &type, reinterpret_cast<BYTE*>(val), &sz);
     RegCloseKey(hKey);
-    return exists;
+    if (status != ERROR_SUCCESS || type != REG_SZ) return false;
+    val[_countof(val) - 1] = 0;
+    wchar_t* path = val;
+    size_t n = wcslen(val);
+    if (n >= 2 && val[0] == L'"' && val[n - 1] == L'"') {
+        val[n - 1] = 0;
+        ++path;
+    }
+    wchar_t exePath[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameW(nullptr, exePath, _countof(exePath));
+    return len && len < _countof(exePath) && !lstrcmpiW(path, exePath);
 }
 
 void ToggleAutoStart() {
@@ -301,7 +293,11 @@ void ToggleAutoStart() {
         RegDeleteValueW(hKey, kRunRegValue);
     } else {
         wchar_t exePath[MAX_PATH] = {};
-        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        DWORD len = GetModuleFileNameW(nullptr, exePath, _countof(exePath));
+        if (!len || len >= _countof(exePath)) {
+            RegCloseKey(hKey);
+            return;
+        }
         std::wstring cmd = L"\"" + std::wstring(exePath) + L"\"";
         RegSetValueExW(hKey, kRunRegValue, 0, REG_SZ,
                        reinterpret_cast<const BYTE*>(cmd.c_str()),
@@ -627,8 +623,15 @@ void ShowCustomHotkeyDialog(HWND owner) {
         InvalidateRect(hDlg, nullptr, FALSE);
     };
 
-    MSG msg;
-    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    MSG msg{};
+    bool quitting = false;
+    while (!st.done) {
+        int result = GetMessageW(&msg, nullptr, 0, 0);
+        if (result <= 0) {
+            if (result == 0) PostQuitMessage(static_cast<int>(msg.wParam));
+            quitting = true;
+            break;
+        }
         bool isDlgMsg = (msg.hwnd == hDlg || IsChild(hDlg, msg.hwnd));
         if (isDlgMsg) {
             if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
@@ -648,13 +651,14 @@ void ShowCustomHotkeyDialog(HWND owner) {
         DispatchMessageW(&msg);
     }
 
-    DestroyWindow(hDlg);
+    if (IsWindow(hDlg)) DestroyWindow(hDlg);
     g_hotkeyDlgWnd = nullptr;
     if (st.hFontTitle) DeleteObject(st.hFontTitle);
     if (st.hFontKey)   DeleteObject(st.hFontKey);
     if (st.hFontHint)  DeleteObject(st.hFontHint);
     if (st.hFontBtn)   DeleteObject(st.hFontBtn);
 
+    if (quitting || !IsWindow(g_hostWnd)) return;
     if (st.accepted && st.hasCaptured) {
         if (!ApplyHotkey(st.captured, true, true) && wasRegistered) {
             // 新快捷键被占用，恢复录制前正在使用的快捷键
@@ -689,7 +693,8 @@ void PinFromClipboard(HWND owner) {
         x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - bw) / 2;
         y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - bh) / 2;
     }
-    snap::PinWindow::Create(g_hInst, std::move(bmp), x, y);
+    if (!snap::PinWindow::Create(g_hInst, std::move(bmp), x, y))
+        ShowTrayBalloon(kAppTitle, L"创建贴图失败，请重试。");
 }
 
 void ShowTrayMenu(HWND hwnd) {
@@ -751,6 +756,15 @@ void ShowTrayMenu(HWND hwnd) {
 }
 
 LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    // 保存对话框会嵌套分派消息，期间不能关闭其所属的遮罩、长截图或贴图。
+    if (snap::IsSaveDialogOpen()) {
+        if (msg == WM_TIMER && wParam == TIMER_DELAY_CAPTURE) {
+            KillTimer(hwnd, TIMER_DELAY_CAPTURE);
+            return 0;
+        }
+        if (msg == WM_DO_CAPTURE || msg == WM_HOTKEY || msg == WM_CLOSE ||
+            msg == WM_COMMAND || msg == WM_TRAYICON || msg == g_wakeupMsg) return 0;
+    }
     if (msg == g_wakeupMsg && g_wakeupMsg != 0) {
         PostMessageW(hwnd, WM_DO_CAPTURE, 0, 0);
         return 0;
@@ -770,15 +784,13 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_DO_CAPTURE:
             KillTimer(hwnd, TIMER_IDLE_TRIM);
             if (g_scrollSession && g_scrollSession->IsActive()) g_scrollSession->Close();
-            if (g_overlay) g_overlay->Start();
+            if (g_overlay && !g_overlay->Start()) ShowTrayBalloon(kAppTitle, L"无法创建截图，请稍后重试。");
             return 0;
 
         case WM_TIMER:
             if (wParam == TIMER_DELAY_CAPTURE) {
                 KillTimer(hwnd, TIMER_DELAY_CAPTURE);
-                KillTimer(hwnd, TIMER_IDLE_TRIM);
-                if (g_scrollSession && g_scrollSession->IsActive()) g_scrollSession->Close();
-                if (g_overlay) g_overlay->Start();
+                PostMessageW(hwnd, WM_DO_CAPTURE, 0, 0);
             } else if (wParam == TIMER_HOTKEY_RETRY) {
                 if (g_hotkeyRegistered && g_activeHotkey == g_preferredHotkey) {
                     g_hotkeyRetryLeft = 0;
@@ -872,9 +884,9 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 }
 
 // ============================================================
-// 命令行无交互端到端自测（--selftest）：验证截屏、全部标注渲染、PNG编码与贴图创建
+// --selftest 只用合成图。仅 --selftest-desktop 额外截取真实桌面、写入剪贴板并创建贴图。
 // ============================================================
-int RunSelfTest(HINSTANCE hInst) {
+int RunSelfTest(HINSTANCE hInst, bool desktop) {
     // HDR numeric conversion, clipped replacement and scroll backend policy.
     {
         const snap::hdr::Tables lut;
@@ -960,7 +972,16 @@ int RunSelfTest(HINSTANCE hInst) {
     }
     if (!snap::EnsureGdiplusStarted()) return 9;
     snap::ScreenCaptureData screen;
-    if (!snap::CaptureVirtualScreen(screen, nullptr)) return 10;
+    // 默认使用合成画布。仅在明确指定桌面测试时截屏、改写剪贴板及创建贴图。
+    std::vector<uint32_t> canvas;
+    if (desktop) {
+        if (!snap::CaptureVirtualScreen(screen, nullptr)) return 10;
+    } else {
+        screen.vw = 400;
+        screen.vh = 300;
+        canvas.resize(screen.vw * screen.vh, 0xff808080u);
+        screen.pixels = canvas.data();
+    }
     if (screen.vw <= 0 || screen.vh <= 0 || !screen.HasPixels()) return 11;
 
     RECT sel = { 0, 0, (std::min)(400, screen.vw), (std::min)(300, screen.vh) };
@@ -1024,53 +1045,57 @@ int RunSelfTest(HINSTANCE hInst) {
     if (!snap::GetEncoderClsid(L"image/png", &pngClsid)) return 13;
 
     // 测试剪贴板双格式写入（CF_DIB + CF_HDROP 文件粘贴）
-    {
-        if (!snap::CopyGdipBitmapToClipboard(nullptr, bmp.get())) return 16;
+    if (desktop) {
+        // 和正常截图一样使用有效的剪贴板所有者。只清理本次实际生成的 PNG。
+        struct ClipboardTest {
+            HWND owner;
+            std::wstring png;
+            ~ClipboardTest() {
+                if (!png.empty()) DeleteFileW(png.c_str());
+                if (owner) DestroyWindow(owner);
+            }
+        } test{CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr), {}};
+        if (!test.owner) return 142;
+        if (!snap::CopyGdipBitmapToClipboard(test.owner, bmp.get(), &test.png)) return 16;
         if (!IsClipboardFormatAvailable(CF_DIB)) return 17;
         if (!IsClipboardFormatAvailable(CF_HDROP)) return 18;
 
-        std::wstring dropPath;
-        if (OpenClipboard(nullptr)) {
+        wchar_t dropPath[MAX_PATH] = {};
+        if (snap::OpenClipboardWithRetry(test.owner)) {
             if (HANDLE hDrop = GetClipboardData(CF_HDROP)) {
-                wchar_t buf[MAX_PATH] = {};
-                if (DragQueryFileW(static_cast<HDROP>(hDrop), 0, buf, MAX_PATH) > 0) {
-                    dropPath = buf;
-                }
+                DragQueryFileW(static_cast<HDROP>(hDrop), 0, dropPath, MAX_PATH);
             }
             CloseClipboard();
         }
-        if (dropPath.empty() || GetFileAttributesW(dropPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (test.png.empty() || test.png != dropPath || GetFileAttributesW(test.png.c_str()) == INVALID_FILE_ATTRIBUTES) {
             return 19;
         }
 
         // 测试从剪贴板读取图片与文字生成贴图
-        auto fromDib = snap::CreateBitmapFromClipboard(nullptr);
+        auto fromDib = snap::CreateBitmapFromClipboard(test.owner);
         if (!fromDib || fromDib->GetWidth() != bmp->GetWidth() || fromDib->GetHeight() != bmp->GetHeight()) {
-            DeleteFileW(dropPath.c_str());
-            return 20;
+            return 133;
         }
-        DeleteFileW(dropPath.c_str());
 
-        if (!snap::CopyTextToClipboard(nullptr, L"SnapTool 剪贴板文字贴图自测\n第二行测试")) return 21;
-        auto fromText = snap::CreateBitmapFromClipboard(nullptr);
-        if (!fromText || fromText->GetWidth() < 120 || fromText->GetHeight() < 48) return 22;
+        if (!snap::CopyTextToClipboard(test.owner, L"SnapTool 剪贴板文字贴图自测\n第二行测试")) return 134;
+        auto fromText = snap::CreateBitmapFromClipboard(test.owner);
+        if (!fromText || fromText->GetWidth() < 120 || fromText->GetHeight() < 48) return 135;
 
-        // 测试 Windows 原生离线 OCR（仅当当前系统支持时验证，Win7/Server 自动跳过不报错）
-        if (snap::IsNativeOcrAvailable()) {
-            auto ocrBmp = snap::RenderTextCardBitmap(L"SnapTool OCR 2026");
-            std::wstring ocrText;
-            if (!ocrBmp || !snap::RecognizeBitmapText(ocrBmp.get(), ocrText)) return 23;
-            if (ocrText.find(L"2026") == std::wstring::npos && ocrText.find(L"OCR") == std::wstring::npos) {
-                return 24;
-            }
-        }
+        // 测试贴图创建与立即销毁
+        auto* pin = snap::PinWindow::Create(hInst, std::move(bmp), 100, 100);
+        if (!pin || snap::PinWindow::GetCount() != 1) return 14;
+        snap::PinWindow::CloseAll();
+        if (snap::PinWindow::GetCount() != 0) return 15;
     }
 
-    // 测试贴图创建与立即销毁
-    auto* pin = snap::PinWindow::Create(hInst, std::move(bmp), 100, 100);
-    if (!pin || snap::PinWindow::GetCount() != 1) return 14;
-    snap::PinWindow::CloseAll();
-    if (snap::PinWindow::GetCount() != 0) return 15;
+    // 使用合成图像测试系统离线 OCR，未安装识别语言时跳过。
+    if (snap::IsNativeOcrAvailable()) {
+        auto ocrBmp = snap::RenderTextCardBitmap(L"SnapTool OCR 2026");
+        std::wstring ocrText;
+        if (!ocrBmp || !snap::RecognizeBitmapText(ocrBmp.get(), ocrText)) return 136;
+        if (ocrText.find(L"2026") == std::wstring::npos && ocrText.find(L"OCR") == std::wstring::npos)
+            return 137;
+    }
 
     // 测试长图拼接引擎（含吸顶栏 30px + 吸底栏 24px + 多次向下滚动 + 无变化帧）
     {
@@ -1269,10 +1294,10 @@ int RunSelfTest(HINSTANCE hInst) {
 
     // 回归测试 5：快捷键配置持久化读写（含预设与自定义组合）、校验与临时回退保护
     {
-        if (IsAllowedHotkey({ 0, 'A' })) return 60;              // 禁止单独字母
-        if (IsAllowedHotkey({ MOD_SHIFT, 'A' })) return 61;      // 禁止单独 Shift+字母
-        if (!IsAllowedHotkey({ MOD_CONTROL, '1' })) return 62;   // 允许 Ctrl + 1
-        if (FormatHotkeyLabel({ MOD_CONTROL, '1' }) != L"Ctrl + 1") return 63;
+        if (IsAllowedHotkey({ 0, 'A' })) return 138;              // 禁止单独字母
+        if (IsAllowedHotkey({ MOD_SHIFT, 'A' })) return 139;      // 禁止单独 Shift+字母
+        if (!IsAllowedHotkey({ MOD_CONTROL, '1' })) return 140;   // 允许 Ctrl + 1
+        if (FormatHotkeyLabel({ MOD_CONTROL, '1' }) != L"Ctrl + 1") return 141;
 
         wchar_t tmpDir[MAX_PATH] = {};
         if (GetTempPathW(MAX_PATH, tmpDir) > 0) {
@@ -1570,8 +1595,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
         }
     }
 
-    if (lpCmdLine && wcsstr(lpCmdLine, L"--selftest")) {
-        int rc = RunSelfTest(hInst);
+    // 按 Windows 参数规则处理引号和末尾空格。只接受单独的自测开关。
+    int argc = 0;
+    auto argv = lpCmdLine && *lpCmdLine ? CommandLineToArgvW(GetCommandLineW(), &argc) : nullptr;
+    const bool desktopTest = argv && argc == 2 && !wcscmp(argv[1], L"--selftest-desktop");
+    const bool selfTest = argv && argc == 2 && !wcscmp(argv[1], L"--selftest");
+    if (argv) LocalFree(argv);
+    if (desktopTest || selfTest) {
+        int rc = RunSelfTest(hInst, desktopTest);
         snap::ShutdownGdiplus();
         return rc;
     }
@@ -1589,7 +1620,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
         return 0;
     }
 
-    g_configPath = GetConfigPath();
+    g_configPath = snap::GetAppConfigPath();
     LoadConfig();
     snap::CleanupClipboardTempFiles();
 

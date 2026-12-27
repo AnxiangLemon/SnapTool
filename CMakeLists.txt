@@ -18,7 +18,10 @@ target_link_libraries(SnapTool PRIVATE
 )
 
 if(MINGW)
-    target_compile_options(SnapTool PRIVATE -Os -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti -Wall -Wextra)
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-Oz" SNAPTOOL_HAS_OZ)
+    target_compile_options(SnapTool PRIVATE $<IF:$<BOOL:${SNAPTOOL_HAS_OZ}>,-Oz,-Os>
+        -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti -Wall -Wextra)
     target_link_options(SnapTool PRIVATE -s -municode -static -static-libgcc -static-libstdc++ -Wl,--gc-sections)
 elseif(MSVC)
     target_compile_options(SnapTool PRIVATE /W4 /O1 /GL /Gw /Gy /GR- /EHs-c- /utf-8)

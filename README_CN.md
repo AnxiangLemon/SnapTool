@@ -8,7 +8,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-**开源、约 365 KB 单文件、零第三方 DLL 依赖**的 Windows 原生截图工具，基于纯 C++17 与 Windows 原生 API（Win32 / GDI+ / DWM）编写。  
+SnapTool 是一款开源的 Windows 截图工具，使用 C++17 和系统原生 API（Win32 / GDI+ / DWM）编写。**单文件约 0.4 MiB，无第三方 DLL 依赖**。
 集智能窗口框选、滚动长截图、原生离线 OCR、常用标注与桌面贴图于一体，绿色免安装，下载即用。
 
 ## 快速下载
@@ -16,7 +16,7 @@
 - **直接下载**：[SnapTool.exe（最新版）](https://github.com/AnxiangLemon/SnapTool/releases/latest/download/SnapTool.exe)
 - **历史版本与更新日志**：[GitHub Releases](https://github.com/AnxiangLemon/SnapTool/releases)
 
-> 单个绿色可执行文件（约 365 KB），无需安装。推荐在 Windows 10 / 11 x64 上使用（兼容 Windows 7 / Server，不支持系统将自动静默隐藏 OCR 入口）。
+> 下载后直接运行，无需安装。推荐在 Windows 10 / 11 x64 上使用，兼容 Windows 7 / Server。系统不支持原生 OCR 时会自动隐藏识别入口。
 
 ## 效果演示
 
@@ -30,7 +30,9 @@
 
 ## 功能特性
 
-- **精准框选与窗口探测**：悬停自动识别可见窗口（基于 DWM），单击选中窗口、拖拽自由框选（按住 `Shift` 锁定正方形），支持 8 手柄与方向键微调，原生适配多显示器与高分屏（Per-Monitor DPI V2）。
+- **精准框选与窗口探测**支持悬停识别可见窗口（基于 DWM），单击选中窗口，拖拽自由框选（按住 `Shift` 锁定正方形），可用 8 个手柄与方向键微调。
+- **多屏工具栏**随选区所在屏幕调整缩放（Per-Monitor DPI V2）。下方空间不足时，工具栏与属性栏一起移到上方、侧面或选区内。窄屏自动换行，切屏时标注字号保持不变。
+- **HDR 截图**在支持的 HDR 屏幕上使用色调映射，改善普通截图和滚动长截图的过曝问题，保留 SDR 区域的原有颜色。
 - **滚动长截图（长图拼接）**：选区后点击长截图按钮或按 `L` 进入长图模式，**纯 C++ 零依赖拼接引擎**，支持**手动滚轮**与**一键自动滚动**（到达底部自动停止）、自动识别并剔除网页吸顶/吸底固定栏、侧边实时预览拼接进度，完成后可直接复制、保存或贴图。
 - **原生离线 OCR 文字识别（Win10/11）**：选区后按 `O` 或点击工具栏 OCR 按钮（贴图右键菜单同样支持），调用系统内置 `Windows.Media.Ocr` 离线识别中英文并自动复制结果到剪贴板。采用全动态加载（`combase.dll`），在 Win7 / Windows Server 等不支持的系统上自动静默隐藏，**零报错、零额外依赖**。
 - **复制图片同时支持右键粘贴为文件**：复制截图时同时写入 `CF_DIB` 位图与 `CF_HDROP` 文件路径（自动缓存在 `%TEMP%\SnapTool\` 并滚动保留最近 10 张），聊天/文档里直接粘贴图片，桌面/文件夹里右键即可直接「粘贴」为 `.png` 文件。
@@ -51,7 +53,7 @@
 | 编辑选区 | `O` | 原生离线 OCR 文字识别并复制（Win10/11） |
 | 编辑选区 | `T` | 贴图到桌面（置顶悬浮窗） |
 | 编辑选区 | `Ctrl + S` / `Ctrl + Shift + S` | 另存为（自动记住上次目录）/ 免弹窗快速保存到上次目录 |
-| 编辑选区 | `Ctrl + Z` / `Ctrl + Y` | 撤销 / 重做标注 |
+| 编辑选区 | `Ctrl + Z` / `Ctrl + Y` 或 `Ctrl + Shift + Z` | 撤销 / 重做标注 |
 | 编辑选区 | 绘制时按住 `Shift` | 锁定正方形 / 正圆 / 45° 对齐箭头 |
 | 编辑选区 | 方向键 / `Shift + 方向键` | 1px / 10px 微调选区位置 |
 | 编辑选区 | 右键 / `Esc` | 右键取消当前选区重选；未选区时右键或 `Esc` 退出 |
@@ -62,13 +64,18 @@
 
 ## 从源码编译
 
-### 方式一：MinGW-w64（推荐，生成约 365 KB 单文件）
+### 使用 MinGW-w64 构建（推荐）
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -RunSelfTest
+powershell -ExecutionPolicy Bypass -File .\tests\run.ps1
 ```
 
-### 方式二：CMake（兼容 MinGW / MSVC）
+`-RunSelfTest` 使用合成图，第二条命令单独编译并运行回归测试。两者都保留当前剪贴板。编译器支持时使用 `-Oz`，否则使用 `-Os`。文件大小随工具链略有变化。
+
+**仅在专用测试环境中使用 `-RunDesktopSelfTest`**。此模式会截取真实桌面、创建贴图并覆盖剪贴板。
+
+### 使用 CMake 构建（兼容 MinGW / MSVC）
 
 ```powershell
 cmake -B build
@@ -82,12 +89,15 @@ cmake --build build --config Release
 ```text
 ├── src/
 │   ├── common.h          # 虚拟桌面截屏、DWM 窗口枚举、剪贴板与图片保存
+│   ├── hdr_capture.h     # HDR 屏幕采集与色调映射
+│   ├── overlay_layout.h  # 多屏工具栏定位、换行与按钮区域
 │   ├── ocr.h             # 动态加载 Windows 10/11 原生离线 OCR（兼容 Win7/Server）
 │   ├── renderer.h        # GDI+ 标注渲染、像素马赛克、放大镜与矢量图标
 │   ├── pin_window.h      # 桌面置顶贴图悬浮窗（缩放、透明、鼠标穿透、OCR）
 │   ├── scroll_capture.h  # 纯 C++ 垂直长图拼接引擎、外侧边框、控制条与实时预览
 │   ├── capture_overlay.h # 全屏双缓冲截图遮罩与交互状态机
 │   └── main.cpp          # 程序入口、托盘菜单、自定义热键录制、配置与自测
+├── tests/                # 独立回归测试与 run.ps1
 ├── .github/workflows/
 │   └── build.yml         # GitHub Actions 自动编译与 Release 发布
 ├── build.ps1             # PowerShell 一键编译脚本

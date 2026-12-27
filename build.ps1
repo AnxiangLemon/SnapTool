@@ -1,6 +1,7 @@
 ﻿param(
     [string]$OutFile = "",
-    [switch]$RunSelfTest
+    [switch]$RunSelfTest,
+    [switch]$RunDesktopSelfTest
 )
 
 $ErrorActionPreference = "Stop"
@@ -42,7 +43,9 @@ try {
 
     Write-Host "[2/3] 编译纯原生单文件 $OutFile ..." -ForegroundColor Cyan
 
-    & g++ -Os -s -std=c++17 -Wall -Wextra -mwindows -municode `
+    $optimizerHelp = & g++ --help=optimizers
+    $sizeOpt = if ($optimizerHelp -cmatch '^\s*-Oz\s') { "-Oz" } else { "-Os" }
+    & g++ $sizeOpt -s -std=c++17 -Wall -Wextra -mwindows -municode `
         -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti `
         -static -static-libgcc -static-libstdc++ `
         "-Wl,--gc-sections" `
@@ -60,12 +63,14 @@ try {
     }
 }
 
-$sizeKB = [Math]::Round((Get-Item $OutFile).Length / 1KB, 1)
-Write-Host "[3/3] 编译成功：$OutFile ($sizeKB KB)" -ForegroundColor Green
+$size = (Get-Item -LiteralPath $OutFile).Length
+$sizeKB = [Math]::Round($size / 1KB, 1)
+Write-Host "[3/3] 编译成功：$OutFile ($sizeKB KiB)" -ForegroundColor Green
 
-if ($RunSelfTest) {
-    Write-Host "[自测] 执行端到端验证..." -ForegroundColor Cyan
-    $p = Start-Process -FilePath $OutFile -ArgumentList "--selftest" -Wait -PassThru
+if ($RunSelfTest -or $RunDesktopSelfTest) {
+    $mode = if ($RunDesktopSelfTest) { "--selftest-desktop" } else { "--selftest" }
+    Write-Host "[自测] $mode" -ForegroundColor Cyan
+    $p = Start-Process -FilePath $OutFile -ArgumentList $mode -WindowStyle Hidden -Wait -PassThru
     if ($p.ExitCode -ne 0) {
         throw "端到端自测失败，ExitCode=$($p.ExitCode)"
     }

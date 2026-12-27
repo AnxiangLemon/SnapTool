@@ -18,6 +18,7 @@
 #include "hdr_capture.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -28,7 +29,7 @@
 
 namespace snap {
 
-static constexpr const wchar_t* kAppVersion = L"1.4.0";
+static constexpr const wchar_t* kAppVersion = L"1.5.0";
 static constexpr const wchar_t* kRepoUrl    = L"https://github.com/AnxiangLemon/SnapTool";
 
 // 从嵌入的多尺寸 .ico 资源加载匹配当前系统 DPI 的应用图标（共享句柄，无需手动 DestroyIcon）
@@ -315,7 +316,8 @@ inline std::wstring GetClipboardTempDir() {
     return dir;
 }
 
-inline void CleanupClipboardTempFiles(size_t keepCount = kMaxClipboardTempFiles) {
+inline void CleanupClipboardTempFiles(size_t keepCount = kMaxClipboardTempFiles,
+                                      const std::wstring* current = nullptr) {
     std::wstring dir = GetClipboardTempDir();
     if (dir.empty()) return;
 
@@ -335,7 +337,9 @@ inline void CleanupClipboardTempFiles(size_t keepCount = kMaxClipboardTempFiles)
         ULARGE_INTEGER uli = {};
         uli.LowPart = fd.ftLastWriteTime.dwLowDateTime;
         uli.HighPart = fd.ftLastWriteTime.dwHighDateTime;
-        files.push_back({ uli.QuadPart, dir + L"\\" + fd.cFileName });
+        std::wstring path = dir + L"\\" + fd.cFileName;
+        if (current && *current == path) continue;
+        files.push_back({ uli.QuadPart, std::move(path) });
     } while (FindNextFileW(hFind, &fd));
     FindClose(hFind);
 
@@ -351,12 +355,10 @@ inline void CleanupClipboardTempFiles(size_t keepCount = kMaxClipboardTempFiles)
     }
 }
 
-inline bool SaveBitmapToClipboardTempFile(Gdiplus::Bitmap* bmp, std::wstring& outPath) {
+inline bool SaveNewPng(Gdiplus::Bitmap* bmp, std::wstring dir, const wchar_t* prefix, std::wstring& outPath) {
     outPath.clear();
-    if (!bmp) return false;
-
-    std::wstring dir = GetClipboardTempDir();
-    if (dir.empty()) return false;
+    if (!bmp || dir.empty()) return false;
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
 
     CLSID pngClsid = {};
     if (!GetEncoderClsid(L"image/png", &pngClsid)) return false;
@@ -364,24 +366,32 @@ inline bool SaveBitmapToClipboardTempFile(Gdiplus::Bitmap* bmp, std::wstring& ou
     SYSTEMTIME st = {};
     GetLocalTime(&st);
     wchar_t baseName[64] = {};
-    swprintf_s(baseName, L"SnapTool_%04d%02d%02d_%02d%02d%02d",
-               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-
-    std::wstring candidate = dir + L"\\" + baseName + L".png";
-    for (int seq = 1; seq <= 99 && GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES; ++seq) {
-        wchar_t suffixed[80] = {};
-        swprintf_s(suffixed, L"%s_%d.png", baseName, seq);
-        candidate = dir + L"\\" + suffixed;
+    swprintf_s(baseName, L"\\%s_%04d%02d%02d_%02d%02d%02d",
+               prefix, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    dir += baseName;
+    for (int seq = 0; seq <= 99; ++seq) {
+        wchar_t suffix[16] = L".png";
+        if (seq) swprintf_s(suffix, L"_%d.png", seq);
+        std::wstring candidate = dir + suffix;
+        // 只清理本次创建的文件。同一秒内重复保存也不能覆盖已有截图。
+        HANDLE file = CreateFileW(candidate.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            if (GetLastError() == ERROR_FILE_EXISTS) continue;
+            return false;
+        }
+        CloseHandle(file);
+        if (bmp->Save(candidate.c_str(), &pngClsid, nullptr) != Gdiplus::Ok) {
+            DeleteFileW(candidate.c_str());
+            return false;
+        }
+        outPath = std::move(candidate);
+        return true;
     }
+    return false;
+}
 
-    if (bmp->Save(candidate.c_str(), &pngClsid, nullptr) != Gdiplus::Ok) {
-        DeleteFileW(candidate.c_str());
-        return false;
-    }
-
-    outPath = std::move(candidate);
-    CleanupClipboardTempFiles(kMaxClipboardTempFiles);
-    return true;
+inline bool SaveBitmapToClipboardTempFile(Gdiplus::Bitmap* bmp, std::wstring& outPath) {
+    return SaveNewPng(bmp, GetClipboardTempDir(), L"SnapTool", outPath);
 }
 
 inline HGLOBAL CreateDropFilesHandle(const std::wstring& filePath) {
@@ -412,26 +422,64 @@ inline bool OpenClipboardWithRetry(HWND owner, int maxAttempts = 6, DWORD delayM
     return false;
 }
 
-inline bool CopyTextToClipboard(HWND owner, const std::wstring& text) {
-    if (!OpenClipboardWithRetry(owner)) return false;
-    EmptyClipboard();
-    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+inline HGLOBAL MakeClipboardData(const void* data, size_t bytes) {
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (hMem) {
-        void* p = GlobalLock(hMem);
-        memcpy(p, text.c_str(), bytes);
-        GlobalUnlock(hMem);
-        SetClipboardData(CF_UNICODETEXT, hMem);
+    if (!hMem) return nullptr;
+    void* p = GlobalLock(hMem);
+    if (!p) {
+        GlobalFree(hMem);
+        return nullptr;
     }
-    CloseClipboard();
-    return hMem != nullptr;
+    memcpy(p, data, bytes);
+    GlobalUnlock(hMem);
+    return hMem;
 }
 
-inline bool CopyGdipBitmapToClipboard(HWND owner, Gdiplus::Bitmap* bmp) {
+// 图片和文本是主格式。文件粘贴是附加能力，仅在 CF_HDROP 写入成功时保留 PNG。
+inline bool PublishClipboard(HWND owner, UINT format, HGLOBAL data, std::wstring* png = nullptr) {
+    const bool opened = data && OpenClipboardWithRetry(owner);
+    const bool copied = opened && EmptyClipboard() && SetClipboardData(format, data);
+    if (!copied && data) GlobalFree(data);
+
+    bool fileCopied = false;
+    if (copied && png) {
+        if (HGLOBAL drop = CreateDropFilesHandle(*png)) {
+            fileCopied = SetClipboardData(CF_HDROP, drop) != nullptr;
+            if (!fileCopied) {
+                GlobalFree(drop);
+            } else if (UINT fmt = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT)) {
+                const DWORD effect = DROPEFFECT_COPY;
+                HGLOBAL handle = MakeClipboardData(&effect, sizeof(effect));
+                if (handle && !SetClipboardData(fmt, handle)) GlobalFree(handle);
+            }
+        }
+    }
+    if (opened) CloseClipboard();
+    if (fileCopied) CleanupClipboardTempFiles(kMaxClipboardTempFiles - 1, png);
+    else if (png) {
+        DeleteFileW(png->c_str());
+        png->clear();
+    }
+    return copied;
+}
+
+inline bool CopyTextToClipboard(HWND owner, const std::wstring& text) {
+    HGLOBAL data = MakeClipboardData(text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+    return PublishClipboard(owner, CF_UNICODETEXT, data);
+}
+
+inline bool CopyGdipBitmapToClipboard(HWND owner, Gdiplus::Bitmap* bmp, std::wstring* publishedPng = nullptr) {
+    if (publishedPng) publishedPng->clear();
     if (!bmp) return false;
     UINT w = bmp->GetWidth();
     UINT h = bmp->GetHeight();
-    if (w == 0 || h == 0) return false;
+    if (!w || !h || w > INT_MAX || h > INT_MAX) return false;
+
+    // 标准自底向上 24bpp CF_DIB，每行补齐到 4 字节。
+    const uint64_t stride24 = (uint64_t(w) * 3 + 3) & ~uint64_t(3);
+    const uint64_t pixelBytes = stride24 * h;
+    if (pixelBytes > MAXDWORD - sizeof(BITMAPINFOHEADER)) return false;
+    const size_t totalBytes = sizeof(BITMAPINFOHEADER) + static_cast<size_t>(pixelBytes);
 
     Gdiplus::Rect rc(0, 0, static_cast<INT>(w), static_cast<INT>(h));
     Gdiplus::BitmapData bd = {};
@@ -439,18 +487,14 @@ inline bool CopyGdipBitmapToClipboard(HWND owner, Gdiplus::Bitmap* bmp) {
         return false;
     }
 
-    // 使用标准自底向上 24bpp CF_DIB（所有 Windows 软件 100% 兼容，不会出现透明变黑）
-    UINT stride24 = ((w * 3 + 3) & ~3u);
-    size_t pixelBytes = static_cast<size_t>(stride24) * h;
-    size_t totalBytes = sizeof(BITMAPINFOHEADER) + pixelBytes;
-
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, totalBytes);
-    if (!hMem) {
+    auto* dst = hMem ? static_cast<uint8_t*>(GlobalLock(hMem)) : nullptr;
+    if (!dst) {
+        if (hMem) GlobalFree(hMem);
         bmp->UnlockBits(&bd);
         return false;
     }
 
-    auto* dst = static_cast<uint8_t*>(GlobalLock(hMem));
     auto* hdr = reinterpret_cast<BITMAPINFOHEADER*>(dst);
     memset(hdr, 0, sizeof(BITMAPINFOHEADER));
     hdr->biSize = sizeof(BITMAPINFOHEADER);
@@ -464,7 +508,7 @@ inline bool CopyGdipBitmapToClipboard(HWND owner, Gdiplus::Bitmap* bmp) {
     uint8_t* dstPixels = dst + sizeof(BITMAPINFOHEADER);
     const auto* srcBase = static_cast<const uint8_t*>(bd.Scan0);
     for (UINT y = 0; y < h; ++y) {
-        const uint8_t* srcRow = srcBase + static_cast<size_t>(h - 1 - y) * bd.Stride;
+        const uint8_t* srcRow = srcBase + static_cast<ptrdiff_t>(h - 1 - y) * bd.Stride;
         uint8_t* dstRow = dstPixels + static_cast<size_t>(y) * stride24;
         for (UINT x = 0; x < w; ++x) {
             dstRow[x * 3 + 0] = srcRow[x * 4 + 0]; // B
@@ -476,61 +520,17 @@ inline bool CopyGdipBitmapToClipboard(HWND owner, Gdiplus::Bitmap* bmp) {
     }
 
     GlobalUnlock(hMem);
-    bmp->UnlockBits(&bd);
+    if (bmp->UnlockBits(&bd) != Gdiplus::Ok) {
+        GlobalFree(hMem);
+        return false;
+    }
 
     // 同步落盘到 %TEMP%\SnapTool\ 并构造 CF_HDROP，使资源管理器/桌面右键可直接“粘贴”为 PNG 文件
-    HGLOBAL hDrop = nullptr;
-    HGLOBAL hDropEffect = nullptr;
-    UINT fmtDropEffect = 0;
     std::wstring tempPngPath;
-    if (SaveBitmapToClipboardTempFile(bmp, tempPngPath)) {
-        hDrop = CreateDropFilesHandle(tempPngPath);
-        if (hDrop) {
-            fmtDropEffect = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
-            if (fmtDropEffect != 0) {
-                hDropEffect = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
-                if (hDropEffect) {
-                    auto* pEffect = static_cast<DWORD*>(GlobalLock(hDropEffect));
-                    if (pEffect) {
-                        *pEffect = DROPEFFECT_COPY;
-                        GlobalUnlock(hDropEffect);
-                    } else {
-                        GlobalFree(hDropEffect);
-                        hDropEffect = nullptr;
-                    }
-                }
-            }
-        }
-    }
-
-    if (!OpenClipboardWithRetry(owner)) {
-        GlobalFree(hMem);
-        if (hDrop) GlobalFree(hDrop);
-        if (hDropEffect) GlobalFree(hDropEffect);
-        return false;
-    }
-    EmptyClipboard();
-    if (!SetClipboardData(CF_DIB, hMem)) {
-        GlobalFree(hMem);
-        if (hDrop) GlobalFree(hDrop);
-        if (hDropEffect) GlobalFree(hDropEffect);
-        CloseClipboard();
-        return false;
-    }
-    if (hDrop) {
-        if (!SetClipboardData(CF_HDROP, hDrop)) {
-            GlobalFree(hDrop);
-            if (hDropEffect) GlobalFree(hDropEffect);
-        } else if (hDropEffect) {
-            if (!SetClipboardData(fmtDropEffect, hDropEffect)) {
-                GlobalFree(hDropEffect);
-            }
-        }
-    } else if (hDropEffect) {
-        GlobalFree(hDropEffect);
-    }
-    CloseClipboard();
-    return true;
+    bool saved = SaveBitmapToClipboardTempFile(bmp, tempPngPath);
+    const bool copied = PublishClipboard(owner, CF_DIB, hMem, saved ? &tempPngPath : nullptr);
+    if (publishedPng) *publishedPng = std::move(tempPngPath);
+    return copied;
 }
 
 inline std::unique_ptr<Gdiplus::Bitmap> CloneBitmap32bpp(Gdiplus::Bitmap* src) {
@@ -542,23 +542,29 @@ inline std::unique_ptr<Gdiplus::Bitmap> CloneBitmap32bpp(Gdiplus::Bitmap* src) {
     if (!out || out->GetLastStatus() != Gdiplus::Ok) return nullptr;
     Gdiplus::Graphics g(out.get());
     g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
-    g.DrawImage(src, 0, 0, static_cast<INT>(w), static_cast<INT>(h));
+    if (g.DrawImage(src, 0, 0, static_cast<INT>(w), static_cast<INT>(h)) != Gdiplus::Ok) return nullptr;
     return out;
 }
 
-inline std::unique_ptr<Gdiplus::Bitmap> RenderTextCardBitmap(const std::wstring& rawText) {
-    // 裁剪首尾空白并限制过长文本，避免生成超大位图
-    std::wstring text = rawText;
-    while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n' || text.back() == L' ' || text.back() == L'\t')) {
-        text.pop_back();
-    }
-    if (text.empty()) return nullptr;
-    constexpr size_t kMaxChars = 2000;
-    if (text.size() > kMaxChars) {
-        text.resize(kMaxChars);
-        text += L"\n...";
-    }
+static constexpr size_t kMaxCardChars = 2000;
 
+inline std::wstring ClipboardCardText(const wchar_t* data, size_t capacity) {
+    // 超出长度上限的部分只检查是否还有正文，不为整段剪贴板文本分配内存。
+    size_t end = 0;
+    for (size_t i = 0; i < capacity && data[i]; ++i) {
+        if (wcschr(L"\r\n \t", data[i])) continue;
+        if (i >= kMaxCardChars) {
+            size_t limit = kMaxCardChars;
+            if (IS_HIGH_SURROGATE(data[limit - 1])) --limit;
+            return std::wstring(data, limit) + L"\n...";
+        }
+        end = i + 1;
+    }
+    return std::wstring(data, end);
+}
+
+inline std::unique_ptr<Gdiplus::Bitmap> RenderTextCardBitmap(const std::wstring& text) {
+    if (text.empty()) return nullptr;
     Gdiplus::Bitmap probe(1, 1, PixelFormat32bppARGB);
     Gdiplus::Graphics pg(&probe);
     pg.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
@@ -598,6 +604,36 @@ inline std::unique_ptr<Gdiplus::Bitmap> RenderTextCardBitmap(const std::wstring&
     return bmp;
 }
 
+// 解析连续存放的 CF_DIB。仅直接读取未压缩格式，其余交给系统转换为 CF_BITMAP。
+inline void* ClipboardDibPixels(BITMAPINFO* info, size_t bytes) {
+    if (!info || bytes < sizeof(BITMAPINFOHEADER)) return nullptr;
+    const auto& h = info->bmiHeader;
+    if (h.biSize > bytes || (h.biSize != sizeof(BITMAPINFOHEADER) && h.biSize != 52 && h.biSize != 56 &&
+        h.biSize != sizeof(BITMAPV4HEADER) && h.biSize != sizeof(BITMAPV5HEADER))) return nullptr;
+    if (h.biPlanes != 1 || h.biWidth <= 0 || !h.biHeight || h.biHeight == LONG_MIN) return nullptr;
+
+    const unsigned bpp = h.biBitCount;
+    if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return nullptr;
+    uint64_t offset = h.biSize;
+    if (h.biCompression == BI_BITFIELDS) {
+        if (bpp != 16 && bpp != 32) return nullptr;
+        // V2 及更高版本的颜色掩码已经包含在头部。
+        if (h.biSize == sizeof(BITMAPINFOHEADER)) offset += 3 * sizeof(DWORD);
+    } else if (h.biCompression != BI_RGB) {
+        return nullptr;
+    }
+    DWORD colors = h.biClrUsed;
+    if (bpp <= 8) {
+        if (!colors) colors = 1u << bpp;
+        if (colors > (1u << bpp)) return nullptr;
+    }
+    offset += uint64_t(colors) * sizeof(RGBQUAD);
+    const uint64_t stride = ((uint64_t(h.biWidth) * bpp + 31) / 32) * 4;
+    const uint64_t height = h.biHeight < 0 ? -h.biHeight : h.biHeight;
+    if (offset > bytes || height > (bytes - offset) / stride || h.biSizeImage > bytes - offset) return nullptr;
+    return reinterpret_cast<uint8_t*>(info) + offset;
+}
+
 inline std::unique_ptr<Gdiplus::Bitmap> CreateBitmapFromClipboard(HWND owner) {
     if (!OpenClipboardWithRetry(owner)) return nullptr;
 
@@ -606,18 +642,11 @@ inline std::unique_ptr<Gdiplus::Bitmap> CreateBitmapFromClipboard(HWND owner) {
     // 1. 优先读取 CF_DIB 位图
     if (HANDLE hDib = GetClipboardData(CF_DIB)) {
         auto* pInfo = static_cast<BITMAPINFO*>(GlobalLock(hDib));
-        if (pInfo && pInfo->bmiHeader.biSize >= sizeof(BITMAPINFOHEADER)) {
-            const auto& hdr = pInfo->bmiHeader;
-            size_t paletteBytes = 0;
-            if (hdr.biBitCount <= 8) {
-                DWORD colors = (hdr.biClrUsed > 0) ? hdr.biClrUsed : (1u << hdr.biBitCount);
-                paletteBytes = static_cast<size_t>(colors) * sizeof(RGBQUAD);
-            } else if (hdr.biCompression == BI_BITFIELDS && hdr.biSize == sizeof(BITMAPINFOHEADER)) {
-                paletteBytes = 3 * sizeof(DWORD);
+        if (pInfo) {
+            if (void* bits = ClipboardDibPixels(pInfo, GlobalSize(hDib))) {
+                std::unique_ptr<Gdiplus::Bitmap> tmp(Gdiplus::Bitmap::FromBITMAPINFO(pInfo, bits));
+                result = CloneBitmap32bpp(tmp.get());
             }
-            const void* pBits = reinterpret_cast<const uint8_t*>(pInfo) + hdr.biSize + paletteBytes;
-            std::unique_ptr<Gdiplus::Bitmap> tmp(Gdiplus::Bitmap::FromBITMAPINFO(pInfo, const_cast<void*>(pBits)));
-            result = CloneBitmap32bpp(tmp.get());
             GlobalUnlock(hDib);
         }
     }
@@ -646,7 +675,7 @@ inline std::unique_ptr<Gdiplus::Bitmap> CreateBitmapFromClipboard(HWND owner) {
     if (!result) {
         if (HANDLE hText = GetClipboardData(CF_UNICODETEXT)) {
             if (const auto* pText = static_cast<const wchar_t*>(GlobalLock(hText))) {
-                clipText = pText;
+                clipText = ClipboardCardText(pText, GlobalSize(hText) / sizeof(wchar_t));
                 GlobalUnlock(hText);
             }
         }
@@ -723,7 +752,7 @@ inline void TrimProcessMemory(bool trimWorkingSet) {
     }
 }
 
-inline std::wstring GetAppConfigPath() {
+inline std::wstring ResolveAppConfigPath() {
     wchar_t base[MAX_PATH] = {};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, base)) && base[0] != L'\0') {
         std::wstring dir = std::wstring(base) + L"\\SnapTool";
@@ -741,9 +770,14 @@ inline std::wstring GetAppConfigPath() {
     return L".\\SnapTool.ini";
 }
 
+inline const std::wstring& GetAppConfigPath() {
+    static const std::wstring path = ResolveAppConfigPath();
+    return path;
+}
+
 inline std::wstring GetLastSaveDir() {
     wchar_t saved[MAX_PATH] = {};
-    std::wstring cfg = GetAppConfigPath();
+    const auto& cfg = GetAppConfigPath();
     GetPrivateProfileStringW(L"Settings", L"LastSaveDir", L"", saved, _countof(saved), cfg.c_str());
     if (saved[0] != L'\0') {
         DWORD attr = GetFileAttributesW(saved);
@@ -760,43 +794,25 @@ inline void SetLastSaveDir(const std::wstring& dir) {
     if (dir.empty()) return;
     DWORD attr = GetFileAttributesW(dir.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return;
-    std::wstring cfg = GetAppConfigPath();
+    const auto& cfg = GetAppConfigPath();
     WritePrivateProfileStringW(L"Settings", L"LastSaveDir", dir.c_str(), cfg.c_str());
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, cfg.c_str());
 }
 
 inline bool QuickSaveGdipBitmap(Gdiplus::Bitmap* bmp, std::wstring& outPath) {
-    outPath.clear();
-    if (!bmp) return false;
-    CLSID clsid = {};
-    if (!GetEncoderClsid(L"image/png", &clsid)) return false;
-
-    std::wstring dir = GetLastSaveDir();
-    if (dir.empty()) return false;
-    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
-
-    SYSTEMTIME st = {};
-    GetLocalTime(&st);
-    wchar_t baseName[64] = {};
-    swprintf_s(baseName, L"Screenshot_%04d%02d%02d_%02d%02d%02d",
-               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-
-    std::wstring candidate = dir + L"\\" + baseName + L".png";
-    for (int seq = 1; seq <= 99 && GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES; ++seq) {
-        wchar_t suffixed[80] = {};
-        swprintf_s(suffixed, L"%s_%d.png", baseName, seq);
-        candidate = dir + L"\\" + suffixed;
-    }
-
-    if (bmp->Save(candidate.c_str(), &clsid, nullptr) != Gdiplus::Ok) {
-        return false;
-    }
-    outPath = std::move(candidate);
-    return true;
+    return SaveNewPng(bmp, GetLastSaveDir(), L"Screenshot", outPath);
 }
 
+// 保存框的嵌套消息循环期间，主窗口不能启动新截图或销毁当前编辑窗口。
+inline bool g_saveDialogOpen = false;
+inline bool IsSaveDialogOpen() { return g_saveDialogOpen; }
+
 inline bool SaveGdipBitmapWithDialog(HWND owner, Gdiplus::Bitmap* bmp) {
-    if (!bmp) return false;
+    if (!bmp || IsSaveDialogOpen()) return false;
+    g_saveDialogOpen = true;
+    struct ResetDialogFlag {
+        ~ResetDialogFlag() { g_saveDialogOpen = false; }
+    } reset;
 
     SYSTEMTIME st = {};
     GetLocalTime(&st);
@@ -856,24 +872,27 @@ inline bool SaveGdipBitmapWithDialog(HWND owner, Gdiplus::Bitmap* bmp) {
 }
 
 // ============================================================
-// 获取系统窗口缩放比（按鼠标所在显示器）
+// 仅缓存系统 API 入口，显示器缩放可能在进程运行期间变化。
 // ============================================================
-inline float GetDpiScaleForPoint(POINT screenPt) {
-    HMONITOR hMon = MonitorFromPoint(screenPt, MONITOR_DEFAULTTONEAREST);
-    if (HMODULE hShcore = LoadLibraryW(L"shcore.dll")) {
-        using FnGetDpi = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-        auto fn = reinterpret_cast<FnGetDpi>(reinterpret_cast<void*>(GetProcAddress(hShcore, "GetDpiForMonitor")));
-        UINT dx = 96, dy = 96;
-        if (fn && SUCCEEDED(fn(hMon, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy))) {
-            FreeLibrary(hShcore);
-            return static_cast<float>(dx) / 96.0f;
-        }
-        FreeLibrary(hShcore);
+inline float GetDpiScaleForMonitor(HMONITOR hMon) {
+    using FnGetDpi = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static const auto fn = []() -> FnGetDpi {
+        HMODULE lib = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return lib ? reinterpret_cast<FnGetDpi>(reinterpret_cast<void*>(GetProcAddress(lib, "GetDpiForMonitor"))) : nullptr;
+    }();
+    UINT dx = 0, dy = 0;
+    if (hMon && fn && SUCCEEDED(fn(hMon, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx) {
+        return static_cast<float>(dx) / 96.0f;
     }
     HDC hdc = GetDC(nullptr);
+    if (!hdc) return 1.0f;
     int dpi = GetDeviceCaps(hdc, LOGPIXELSX);
     ReleaseDC(nullptr, hdc);
     return dpi > 0 ? static_cast<float>(dpi) / 96.0f : 1.0f;
+}
+
+inline float GetDpiScaleForPoint(POINT screenPt) {
+    return GetDpiScaleForMonitor(MonitorFromPoint(screenPt, MONITOR_DEFAULTTONEAREST));
 }
 
 } // namespace snap

@@ -23,7 +23,13 @@ jobs:
       - name: Build SnapTool.exe (MinGW-w64)
         shell: pwsh
         run: |
-          .\build.ps1 -RunSelfTest
+          .\build.ps1 -RunDesktopSelfTest
+          $bytes = (Get-Item .\SnapTool.exe).Length
+          "SnapTool.exe · $bytes bytes · $(g++ -dumpmachine) GCC $(g++ -dumpfullversion)" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Run isolated regression tests
+        shell: pwsh
+        run: .\tests\run.ps1
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4

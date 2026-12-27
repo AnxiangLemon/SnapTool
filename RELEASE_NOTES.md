@@ -1,28 +1,21 @@
-## Enhanced Privacy Redaction: Rectangle Mosaic & Gaussian Blur ✨
+## Multi-monitor toolbars and HDR capture
 
-This release builds on [v1.3.0](https://github.com/AnxiangLemon/SnapTool/releases/tag/v1.3.0) to upgrade the privacy redaction tool with **Rectangle Region Selection** and **Gaussian Blur**, while keeping the single-file executable lightweight (~400 KB) and zero-dependency.
+Download **SnapTool.exe** below and run it directly on Windows x64. It remains a single portable file with no third-party DLLs.
 
-### Highlights
+- **Keep both toolbars in view.** The toolbar and its options move together above, beside, or inside the selection when space runs out below. Buttons wrap on narrow screens. Moving between displays keeps annotation text at the same size.
+- **Reduce overexposure on HDR displays.** Regular and scrolling screenshots now use tone mapping on supported HDR displays. SDR regions retain their original colors. Thanks to [@excoilgun](https://github.com/excoilgun) for [PR #2](https://github.com/AnxiangLemon/SnapTool/pull/2).
+- **Keep your work when an export fails.** Retry copying, saving, or pinning without losing the selection. If SnapTool cannot render a mosaic or blur, it stops the export. Finish an active stroke before copying.
+- **Edit with less redraw work.** Moving the magnifier or hovering over toolbar buttons updates only the affected area. Scrolling captures allocate canvas memory as they grow, and the preview stays clear of the controls.
+- **Recognize larger images.** Offline OCR scales its input to the system limit without resizing the original image. You can also redo edits with `Ctrl + Shift + Z` or `Ctrl + Y`.
 
-- 🟦 **Rectangle Region Redaction**: Switch between **Freehand Brush** and **Rectangle Region** directly in the Mosaic secondary property bar. Drag to cleanly redact blocks of text, keys, phone numbers, or chat messages with pixel-accurate edges (hold `Shift` for a 1:1 square).
-- 💧 **Native Gaussian Blur**: Added a pure C++, zero-dependency **3-Pass O(1) Sliding-Window Gaussian Blur** engine (with padded sampling to eliminate edge seams and automatic 2× bilinear downsampling for smooth 60fps dragging on large/4K regions). Works seamlessly with both **Freehand Brush** (anti-aliased round `TextureBrush` strokes) and **Rectangle Region**.
-- 🔄 **Live Style Switching & Full Editing**:
-  - Select any existing mosaic/blur annotation and click the **Pixelate / Blur** toggle in the property bar to switch styles in place with full Undo/Redo support.
-  - Rectangle redactions support click-inside dragging, 8-handle resizing (`Shift` locks square), 3 strength levels, arrow-key nudging, and `Delete`/`Backspace` removal.
-- 🧪 **Regression Tests**: Added `--selftest` cases covering rectangle mosaic, rectangle/brush Gaussian blur rendering, hit-testing, handle resizing, and smooth edge-transition verification.
+## 多屏工具栏与 HDR 截图
 
----
+下载下方的 **SnapTool.exe** 即可在 Windows x64 上运行。仍是单文件绿色版，无需安装第三方 DLL。
 
-## 更新说明（简体中文）✨
+- **横竖屏混用时，工具栏不再掉出屏幕。** 选区下方空间不足时，主工具栏和属性栏会一起移到上方、侧面或选区内。窄屏自动换行，跨屏移动时标注字号保持不变。
+- **改善 HDR 截图过曝。** 普通截图和滚动长截图在支持的 HDR 屏幕上使用色调映射，保留 SDR 区域的原有颜色。感谢 [@excoilgun](https://github.com/excoilgun) 贡献 [PR #2](https://github.com/AnxiangLemon/SnapTool/pull/2)。
+- **导出失败后可以重试。** 复制、保存或贴图失败时保留当前内容。马赛克或模糊合成失败时停止导出。画笔尚未松开时会提示先完成标注。
+- **减少重绘和长图内存开销。** 移动放大镜、悬停工具栏时只刷新相关区域。长截图画布随拼接进度申请内存，预览会避开控制条。
+- **大图也能使用离线 OCR。** 识别前按系统支持的尺寸等比缩小副本，保留原图尺寸。新增 `Ctrl + Shift + Z` 重做，原有的 `Ctrl + Y` 仍然可用。
 
-本版本基于 [v1.3.0](https://github.com/AnxiangLemon/SnapTool/releases/tag/v1.3.0) 推出，重点升级截图隐私打码能力（回应 [#1](https://github.com/AnxiangLemon/SnapTool/issues/1)），在保持单文件约 400 KB、零外部依赖与主工具栏极简布局的前提下，新增**矩形框选打码**与**高斯模糊**：
-
-- 🟦 **新增「矩形框选」打码形态**：点击「马赛克 / 高斯模糊」工具后，可在二级属性栏自由切换 **涂抹区域 / 矩形框选**；拖拽拉框即可一次性整齐遮挡大段文字、手机号、密钥或聊天记录，边缘精准裁剪不溢出（按住 `Shift` 锁定 1:1 正方形）。
-- 💧 **新增「高斯模糊」效果**：纯 C++ 实现零依赖 **3-Pass O(1) 滑动窗口高斯模糊**引擎（外扩采样消除边界色差，大面积拖拽自动 2× 双线性降采样确保高分屏下流畅 60fps），同时支持 **涂抹模糊**（圆润抗锯齿笔触）与 **矩形模糊**。
-- 🔄 **原地无损切换与完整二次编辑**：
-  - 选中已绘制的打码标注后，可在二级属性栏一键实时切换 **像素马赛克 / 高斯模糊** 或 **3 档颗粒与模糊强度**，并完整接入快照撤销/重做（`Ctrl+Z` / `Ctrl+Y`）。
-  - 矩形打码画完后支持点击内部整体拖动、8 手柄自由缩放、方向键微调及 `Delete` / `Backspace` 删除。
-- 🧪 **补充回归自测**：在 `--selftest` 中新增矩形马赛克、矩形/涂抹高斯模糊渲染及黑白阶跃边缘平滑过渡与边界隔离验证。
-
-### Full Changelog
-**Full Changelog**: https://github.com/AnxiangLemon/SnapTool/compare/v1.3.0...v1.4.0
+[Full changelog · 完整变更记录](https://github.com/AnxiangLemon/SnapTool/compare/v1.4.0...v1.5.0)

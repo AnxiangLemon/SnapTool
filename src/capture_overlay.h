@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "overlay_layout.h"
 #include "ocr.h"
 #include "renderer.h"
 #include "pin_window.h"
@@ -72,7 +73,10 @@ public:
 
         POINT cur = {};
         GetCursorPos(&cur);
-        m_scale = GetDpiScaleForPoint(cur);
+        m_pointerScreen = {};
+        m_selectionScreen = {};
+        m_textScale = GetDpiScaleForPoint(cur);
+        m_displayChanged = false;
         m_cursorLocal = { cur.x - m_screen.vx, cur.y - m_screen.vy };
         UpdateHoverWindow(m_cursorLocal);
 
@@ -89,11 +93,15 @@ public:
             return false;
         }
 
-        InitBackBuffer();
+        if (!InitBackBuffer()) {
+            Close();
+            return false;
+        }
+        Redraw();
         ShowWindow(m_hwnd, SW_SHOW);
         SetForegroundWindow(m_hwnd);
         SetFocus(m_hwnd);
-        Redraw();
+        UpdateWindow(m_hwnd);
         return true;
     }
 
@@ -133,6 +141,7 @@ public:
     }
 
 private:
+    friend struct OverlayTest;
     enum class Phase { Hovering, Selecting, Editing };
     enum class DragMode {
         None, MoveSel,
@@ -168,33 +177,29 @@ private:
         registered = true;
     }
 
-    void InitBackBuffer() {
+    bool InitBackBuffer() {
         FreeBackBuffer();
         HDC hdc = GetDC(m_hwnd);
+        if (!hdc) return false;
         m_backDC = CreateCompatibleDC(hdc);
-        m_backBmp = CreateCompatibleBitmap(hdc, m_screen.vw, m_screen.vh);
-        m_backOld = SelectObject(m_backDC, m_backBmp);
-
         m_srcDC = CreateCompatibleDC(hdc);
-        m_srcOld = SelectObject(m_srcDC, m_screen.hBitmap);
+        if (m_backDC) m_backBmp = CreateCompatibleBitmap(hdc, m_screen.vw, m_screen.vh);
         ReleaseDC(m_hwnd, hdc);
+        if (!m_backBmp || !m_srcDC) return false;
+        m_backOld = SelectObject(m_backDC, m_backBmp);
+        m_srcOld = SelectObject(m_srcDC, m_screen.hBitmap);
+        return m_backOld && m_srcOld;
     }
 
     void FreeBackBuffer() {
-        if (m_srcDC) {
-            SelectObject(m_srcDC, m_srcOld);
-            DeleteDC(m_srcDC);
-            m_srcDC = nullptr;
-            m_srcOld = nullptr;
-        }
-        if (m_backDC) {
-            SelectObject(m_backDC, m_backOld);
-            DeleteObject(m_backBmp);
-            DeleteDC(m_backDC);
-            m_backDC = nullptr;
-            m_backBmp = nullptr;
-            m_backOld = nullptr;
-        }
+        if (m_srcOld) SelectObject(m_srcDC, m_srcOld);
+        if (m_backOld) SelectObject(m_backDC, m_backOld);
+        if (m_srcDC) DeleteDC(m_srcDC);
+        if (m_backDC) DeleteDC(m_backDC);
+        if (m_backBmp) DeleteObject(m_backBmp);
+        m_srcDC = m_backDC = nullptr;
+        m_srcOld = m_backOld = nullptr;
+        m_backBmp = nullptr;
     }
 
     void UpdateHoverWindow(POINT localPt) {
@@ -311,7 +316,7 @@ private:
         int bestDiff = 0x7fffffff;
         for (int i = 0; i < 3; ++i) {
             int presetVal = (a.type == ToolType::Text)
-                ? static_cast<int>(kFontPresets[i] * m_scale)
+                ? static_cast<int>(kFontPresets[i] * m_textScale)
                 : ((a.type == ToolType::Mosaic) ? kMosaicPresets[i] : kStrokePresets[i]);
             int curVal = (a.type == ToolType::Text) ? a.fontSize : a.strokeWidth;
             int diff = std::abs(presetVal - curVal);
@@ -330,6 +335,34 @@ private:
         return m_tool;
     }
 
+    struct Display {
+        HMONITOR monitor = nullptr;
+        RECT work{};
+        float scale = 1;
+    };
+
+    // 工作区在遮罩窗口内的位置可以为正偏移，系统屏幕坐标本身也可能为负。
+    void UpdateDisplay(Display& d, HMONITOR monitor) {
+        if (d.monitor == monitor && d.work.right > d.work.left) return;
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        d.monitor = monitor;
+        const RECT canvas{m_screen.vx, m_screen.vy, m_screen.vx + m_screen.vw, m_screen.vy + m_screen.vh};
+        if (!GetMonitorInfoW(monitor, &info) || !IntersectRect(&d.work, &canvas, &info.rcWork)) {
+            // 热插拔后原画布可能只覆盖部分显示器。主屏仍与原始画布相交。
+            monitor = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+            if (!GetMonitorInfoW(monitor, &info) || !IntersectRect(&d.work, &canvas, &info.rcWork))
+                d.work = canvas;
+        }
+        OffsetRect(&d.work, -m_screen.vx, -m_screen.vy);
+        d.scale = GetDpiScaleForMonitor(monitor);
+    }
+
+    void UpdatePointerDisplay() {
+        POINT pt = {m_cursorLocal.x + m_screen.vx, m_cursorLocal.y + m_screen.vy};
+        UpdateDisplay(m_pointerScreen, MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST));
+    }
+
     // 计算浮动工具栏与二级属性栏布局
     void ComputeToolbarLayout() {
         m_toolbarBtns.clear();
@@ -339,10 +372,21 @@ private:
         m_mosaicStyleRects.clear();
         m_toolbarRect = { 0, 0, 0, 0 };
         m_subBarRect = { 0, 0, 0, 0 };
-        if (m_phase != Phase::Editing) return;
+        if (m_phase != Phase::Editing) {
+            UpdatePointerDisplay();
+            m_scale = m_pointerScreen.scale;
+            m_work = m_pointerScreen.work;
+            return;
+        }
 
+        if (!m_textEdit || !m_selectionScreen.monitor) {
+            RECT desktop = m_selRect;
+            OffsetRect(&desktop, m_screen.vx, m_screen.vy);
+            UpdateDisplay(m_selectionScreen, MonitorFromRect(&desktop, MONITOR_DEFAULTTONEAREST));
+        }
+        m_work = m_selectionScreen.work;
         struct Def { ToolbarAction act; const wchar_t* tip; bool sep; };
-        std::vector<Def> defs = {
+        static constexpr Def defs[] = {
             { ToolbarAction::ToolRect,      L"矩形",                 false },
             { ToolbarAction::ToolEllipse,   L"椭圆",                 false },
             { ToolbarAction::ToolArrow,     L"箭头",                 false },
@@ -354,61 +398,22 @@ private:
             { ToolbarAction::Undo,          L"撤销 (Ctrl+Z)",        false },
             { ToolbarAction::Redo,          L"重做 (Ctrl+Y)",        true  },
             { ToolbarAction::ScrollCapture, L"长截图 (L)",           false },
+            { ToolbarAction::Ocr,           L"文字识别 OCR (O)",       false },
+            { ToolbarAction::Pin,           L"贴到桌面 (T)",           false },
+            { ToolbarAction::Save,          L"保存图片 (Ctrl+S)",      false },
+            { ToolbarAction::Cancel,        L"取消 (Esc)",             false },
+            { ToolbarAction::CopyDone,      L"完成并复制 (Enter)",     false },
         };
-        if (IsNativeOcrAvailable()) {
-            defs.push_back({ ToolbarAction::Ocr, L"文字识别 OCR (O)", false });
-        }
-        defs.push_back({ ToolbarAction::Pin,      L"贴到桌面 (T)",         false });
-        defs.push_back({ ToolbarAction::Save,     L"保存图片 (Ctrl+S)",    false });
-        defs.push_back({ ToolbarAction::Cancel,   L"取消 (Esc)",           false });
-        defs.push_back({ ToolbarAction::CopyDone, L"完成并复制 (Enter)",   false });
-
-        int btnW = static_cast<int>(32 * m_scale);
-        int btnH = static_cast<int>(30 * m_scale);
-        int padX = static_cast<int>(8 * m_scale);
-        int padY = static_cast<int>(5 * m_scale);
-        int gap  = static_cast<int>(3 * m_scale);
-        int sepW = static_cast<int>(10 * m_scale);
-
-        int totalW = padX * 2;
-        for (size_t i = 0; i < defs.size(); ++i) {
-            totalW += btnW;
-            if (i + 1 < defs.size()) totalW += defs[i].sep ? sepW : gap;
-        }
-        int barH = btnH + padY * 2;
-
-        // 确定工具栏位置：优先选区右下方，放不下放右上方，再放不下贴内侧底部
-        int margin = static_cast<int>(8 * m_scale);
-        ToolType subTool = GetSubBarToolType();
-        bool hasSub = (subTool != ToolType::None);
-        int subH = hasSub ? static_cast<int>(36 * m_scale) : 0;
-        int needH = barH + (hasSub ? (subH + static_cast<int>(6 * m_scale)) : 0);
-
-        int bx = m_selRect.right - totalW;
-        bx = (std::max)(8, (std::min)(bx, m_screen.vw - totalW - 8));
-
-        int by = m_selRect.bottom + margin;
-        bool placeSubBelow = true;
-        if (by + needH + 8 > m_screen.vh) {
-            if (m_selRect.top - margin - needH >= 8) {
-                by = m_selRect.top - margin - barH;
-                placeSubBelow = false;
-            } else {
-                by = (std::max)(8, static_cast<int>(m_selRect.bottom) - margin - barH);
-                placeSubBelow = false;
-            }
-        }
-
-        m_toolbarRect = { bx, by, bx + totalW, by + barH };
-        int cx = bx + padX;
-        for (size_t i = 0; i < defs.size(); ++i) {
-            ToolbarBtn tb;
-            tb.action = defs[i].act;
-            tb.tooltip = defs[i].tip;
-            tb.isSeparatorAfter = defs[i].sep;
-            tb.rect = { cx, by + padY, cx + btnW, by + padY + btnH };
-            m_toolbarBtns.push_back(tb);
-            cx += btnW + (defs[i].sep ? sepW : gap);
+        const bool ocr = IsNativeOcrAvailable();
+        const ToolType subTool = GetSubBarToolType();
+        const bool hasSub = subTool != ToolType::None;
+        const auto bar = layout::PlaceToolbar(m_selRect, m_work, m_selectionScreen.scale, ocr, hasSub);
+        m_scale = bar.scale;
+        m_toolbarRect = bar.main;
+        for (const auto& def : defs) {
+            if (!ocr && def.act == ToolbarAction::Ocr) continue;
+            int i = static_cast<int>(m_toolbarBtns.size());
+            m_toolbarBtns.push_back({def.act, bar.Button(i), def.tip, def.sep && !(bar.wrap && i == 7)});
         }
 
         // 二级属性栏（粗细/字号 + 颜色 或 马赛克形态切换）
@@ -429,16 +434,11 @@ private:
                 int groupW = modeItemW * 2 + modeGap;
                 subW += static_cast<int>(14 * m_scale) + groupW + static_cast<int>(14 * m_scale) + groupW;
             }
-            int sy = placeSubBelow
-                ? (m_toolbarRect.bottom + static_cast<int>(6 * m_scale))
-                : (m_toolbarRect.top - static_cast<int>(6 * m_scale) - subH);
-            sy = (std::max)(8, (std::min)(sy, m_screen.vh - subH - 8));
-            int sx = (std::max)(8, (std::min)(bx, m_screen.vw - subW - 8));
-
-            m_subBarRect = { sx, sy, sx + subW, sy + subH };
-
+            int sx = bar.sub.left;
+            m_subBarRect = bar.sub;
+            m_subBarRect.right = sx + subW;
             int ix = sx + subPadX;
-            int cy = sy + subH / 2;
+            int cy = (bar.sub.top + bar.sub.bottom) / 2;
             for (int i = 0; i < 3; ++i) {
                 m_sizeRects.push_back({ ix, cy - szItemW / 2, ix + szItemW, cy + szItemW / 2 });
                 ix += szItemW;
@@ -481,14 +481,14 @@ private:
         }
         m_textOrigin = localPt;
 
-        int fontPx = static_cast<int>(kFontPresets[m_sizeIdx] * m_scale);
+        int fontPx = static_cast<int>(kFontPresets[m_sizeIdx] * m_textScale);
         m_textFont = CreateFontW(-fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
 
-        int editW = (std::max)(static_cast<int>(140 * m_scale), (std::min)(static_cast<int>(360 * m_scale),
+        int editW = (std::max)(static_cast<int>(140 * m_textScale), (std::min)(static_cast<int>(360 * m_textScale),
                                static_cast<int>(m_selRect.right - localPt.x - 4)));
-        int editH = (std::max)(static_cast<int>(36 * m_scale), fontPx + static_cast<int>(16 * m_scale));
+        int editH = (std::max)(static_cast<int>(36 * m_textScale), fontPx + static_cast<int>(16 * m_textScale));
         int ex = (std::max)(m_selRect.left + 2, (std::min)(localPt.x, m_selRect.right - editW - 2));
         int ey = (std::max)(m_selRect.top + 2, (std::min)(localPt.y, m_selRect.bottom - editH - 2));
         m_textOrigin = { ex, ey };
@@ -543,7 +543,7 @@ private:
     void AutoResizeTextEdit() {
         if (!m_textEdit) return;
         int lines = static_cast<int>(SendMessageW(m_textEdit, EM_GETLINECOUNT, 0, 0));
-        int fontPx = static_cast<int>(kFontPresets[m_sizeIdx] * m_scale);
+        int fontPx = static_cast<int>(kFontPresets[m_sizeIdx] * m_textScale);
         int needH = (std::max)(1, lines) * (fontPx + 6) + 14;
         RECT rc;
         GetWindowRect(m_textEdit, &rc);
@@ -572,7 +572,7 @@ private:
         if (editIdx >= 0 && editIdx < static_cast<int>(m_annotations.size())) {
             auto& target = m_annotations[editIdx];
             COLORREF newColor = kColorPresets[m_colorIdx].rgb;
-            int newFontSize = static_cast<int>(kFontPresets[m_sizeIdx] * m_scale);
+            int newFontSize = static_cast<int>(kFontPresets[m_sizeIdx] * m_textScale);
             if (!hasNonSpace) {
                 PushCurrentToUndo();
                 m_annotations.erase(m_annotations.begin() + editIdx);
@@ -591,7 +591,7 @@ private:
             Annotation a;
             a.type = ToolType::Text;
             a.color = kColorPresets[m_colorIdx].rgb;
-            a.fontSize = static_cast<int>(kFontPresets[m_sizeIdx] * m_scale);
+            a.fontSize = static_cast<int>(kFontPresets[m_sizeIdx] * m_textScale);
             a.start = { m_textOrigin.x + 3, m_textOrigin.y + 3 };
             a.text = std::move(txt);
             m_annotations.push_back(std::move(a));
@@ -619,47 +619,55 @@ private:
     // ============================================================
     // 导出动作：复制 / 保存 / 钉图
     // ============================================================
-    void ActionCopyAndFinish() {
+    void ShowHint(const std::wstring& text) {
+        m_toastText = text;
+        if (m_hwnd) SetTimer(m_hwnd, 2, 1800, nullptr);
+        Redraw();
+    }
+
+    bool ReadyToFinish() {
+        // 鼠标松开前，预览中的笔迹尚未写入标注列表，不能导出漏掉遮挡的图片。
+        if (m_isDrawing) {
+            ShowHint(L"请先松开鼠标完成标注");
+            return false;
+        }
         CommitTextEdit();
-        if (m_phase != Phase::Editing || RectWidth(m_selRect) <= 0 || RectHeight(m_selRect) <= 0) {
-            Close();
-            return;
-        }
+        return m_phase == Phase::Editing && !IsRectEmpty(&m_selRect);
+    }
+
+    std::unique_ptr<Gdiplus::Bitmap> RenderSelection() {
+        if (!ReadyToFinish()) return nullptr;
         auto bmp = RenderFinalBitmap(m_screen, m_selRect, m_annotations);
-        if (bmp) {
-            CopyGdipBitmapToClipboard(m_hwnd, bmp.get());
-        }
-        Close();
+        if (!bmp) ShowHint(L"图片合成失败，已保留编辑内容，请重试");
+        return bmp;
+    }
+
+    void ActionCopyAndFinish() {
+        auto bmp = RenderSelection();
+        if (!bmp) return;
+        if (CopyGdipBitmapToClipboard(m_hwnd, bmp.get())) Close();
+        else ShowHint(L"复制失败，请重试或按 Ctrl+S 保存");
     }
 
     void ActionQuickSaveAndFinish() {
-        CommitTextEdit();
-        if (m_phase != Phase::Editing || RectWidth(m_selRect) <= 0 || RectHeight(m_selRect) <= 0) return;
-        auto bmp = RenderFinalBitmap(m_screen, m_selRect, m_annotations);
+        auto bmp = RenderSelection();
         if (!bmp) return;
         std::wstring savedPath;
         if (QuickSaveGdipBitmap(bmp.get(), savedPath)) {
             Close();
             NotifyUser(L"已快速保存到：" + savedPath);
         } else {
-            m_toastText = L"快速保存失败，请尝试 Ctrl+S 手动另存为";
-            SetTimer(m_hwnd, 2, 1800, nullptr);
-            Redraw();
+            ShowHint(L"快速保存失败，请尝试 Ctrl+S 手动另存为");
         }
     }
 
     void ActionSaveAndFinish() {
-        CommitTextEdit();
-        if (m_phase != Phase::Editing || RectWidth(m_selRect) <= 0 || RectHeight(m_selRect) <= 0) return;
-        auto bmp = RenderFinalBitmap(m_screen, m_selRect, m_annotations);
+        auto bmp = RenderSelection();
         if (!bmp) return;
-
-        // 暂时取消置顶避免遮挡系统文件对话框
         SetWindowPos(m_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-        bool saved = SaveGdipBitmapWithDialog(m_hwnd, bmp.get());
-        if (saved) {
+        if (SaveGdipBitmapWithDialog(m_hwnd, bmp.get())) {
             Close();
-        } else {
+        } else if (m_hwnd) {
             SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
             SetForegroundWindow(m_hwnd);
             Redraw();
@@ -667,55 +675,47 @@ private:
     }
 
     void ActionOcrAndFinish() {
-        CommitTextEdit();
-        if (m_phase != Phase::Editing || RectWidth(m_selRect) <= 0 || RectHeight(m_selRect) <= 0) return;
         if (!IsNativeOcrAvailable()) {
-            m_toastText = L"当前系统不支持内置 OCR 文字识别";
-            SetTimer(m_hwnd, 2, 1800, nullptr);
-            Redraw();
+            ShowHint(L"当前系统不支持内置 OCR 文字识别");
             return;
         }
-        auto bmp = RenderFinalBitmap(m_screen, m_selRect, m_annotations);
+        auto bmp = RenderSelection();
         if (!bmp) return;
         std::wstring text;
-        if (RecognizeBitmapText(bmp.get(), text) && !text.empty()) {
-            CopyTextToClipboard(m_hwnd, text);
+        if (!RecognizeBitmapText(bmp.get(), text) || text.empty()) {
+            ShowHint(L"未识别到文字，请尝试放大选区或更换区域");
+        } else if (!CopyTextToClipboard(m_hwnd, text)) {
+            ShowHint(L"已识别文字，但复制失败，请重试");
+        } else {
             Close();
             std::wstring preview = text.size() > 60 ? (text.substr(0, 60) + L"...") : text;
             NotifyUser(L"OCR 识别成功（已复制到剪贴板）：\n" + preview);
-        } else {
-            m_toastText = L"未识别到文字，请尝试放大选区或更换区域";
-            SetTimer(m_hwnd, 2, 1800, nullptr);
-            Redraw();
         }
     }
 
     void ActionPinAndFinish() {
-        CommitTextEdit();
-        if (m_phase != Phase::Editing || RectWidth(m_selRect) <= 0 || RectHeight(m_selRect) <= 0) return;
-        auto bmp = RenderFinalBitmap(m_screen, m_selRect, m_annotations);
+        auto bmp = RenderSelection();
+        if (!bmp) return;
         int sx = m_screen.vx + m_selRect.left;
         int sy = m_screen.vy + m_selRect.top;
-        Close();
-        if (bmp) {
-            PinWindow::Create(m_hInst, std::move(bmp), sx, sy);
-        }
+        if (PinWindow::Create(m_hInst, std::move(bmp), sx, sy)) Close();
+        else ShowHint(L"创建贴图失败，请重试或保存");
     }
 
     void ActionStartScrollCapture() {
-        CommitTextEdit();
-        if (m_phase != Phase::Editing || RectWidth(m_selRect) < 32 || RectHeight(m_selRect) < 32) return;
+        if (m_displayChanged) {
+            ShowHint(L"显示布局已变化，请退出后重新截图");
+            return;
+        }
+        if (!ReadyToFinish() || RectWidth(m_selRect) < 32 || RectHeight(m_selRect) < 32) return;
         RECT screenRect = {
             m_screen.vx + m_selRect.left,
             m_screen.vy + m_selRect.top,
             m_screen.vx + m_selRect.right,
             m_screen.vy + m_selRect.bottom
         };
-        float scale = m_scale;
-        Close();
-        if (m_scrollSession) {
-            m_scrollSession->Start(screenRect, scale);
-        }
+        if (m_scrollSession && m_scrollSession->Start(screenRect, m_scale)) Close();
+        else ShowHint(L"无法开始长截图，请缩小选区或重试");
     }
 
     void ActionUndo() {
@@ -799,14 +799,27 @@ private:
     // ============================================================
     // 全屏双缓冲绘制
     // ============================================================
+    // 只同步更新命中区域。连续的鼠标消息交由 WM_PAINT 合并，保留每个笔迹采样点。
     void Redraw() {
         if (!m_hwnd || !m_backDC || !m_srcDC) return;
         ComputeToolbarLayout();
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
 
-        // 1. 拷贝原始桌面底图
-        BitBlt(m_backDC, 0, 0, m_screen.vw, m_screen.vh, m_srcDC, 0, 0, SRCCOPY);
+    RECT ToolbarDamage() const {
+        RECT dirty{};
+        UnionRect(&dirty, &m_toolbarRect, &m_subBarRect);
+        InflateRect(&dirty, int(100 * m_scale), int(40 * m_scale));
+        return dirty;
+    }
+
+    void PaintOverlay(const RECT& dirty) {
+        // 1. 恢复待重绘区域
+        BitBlt(m_backDC, dirty.left, dirty.top, RectWidth(dirty), RectHeight(dirty),
+               m_srcDC, dirty.left, dirty.top, SRCCOPY);
 
         Gdiplus::Graphics g(m_backDC);
+        g.SetClip(Gdiplus::Rect(dirty.left, dirty.top, RectWidth(dirty), RectHeight(dirty)));
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
@@ -832,25 +845,36 @@ private:
 
         // 3. 在选区内部裁剪绘制全部标注 + 正在绘制的临时标注
         if (m_phase == Phase::Editing && hasActive) {
-            g.SetClip(Gdiplus::Rect(m_selRect.left, m_selRect.top, RectWidth(m_selRect), RectHeight(m_selRect)));
-            for (int i = 0; i < static_cast<int>(m_annotations.size()); ++i) {
-                if (i == m_editingTextAnnIdx) continue;
-                DrawAnnotation(g, m_annotations[i], m_screen, 0, 0);
-            }
-            if (m_isDrawing) {
-                DrawAnnotation(g, m_currentDraw, m_screen, 0, 0);
-                if (m_currentDraw.type == ToolType::Mosaic && m_currentDraw.mosaicMode == MosaicMode::Rect) {
-                    RECT mr = NormalizeRect(m_currentDraw.start, m_currentDraw.end);
-                    if (RectWidth(mr) >= 1 && RectHeight(mr) >= 1) {
-                        Gdiplus::Pen guidePen(Gdiplus::Color(210, 56, 189, 248), 1.3f * m_scale);
-                        guidePen.SetDashStyle(Gdiplus::DashStyleDash);
-                        g.DrawRectangle(&guidePen,
-                                        static_cast<float>(mr.left), static_cast<float>(mr.top),
-                                        static_cast<float>(RectWidth(mr)), static_cast<float>(RectHeight(mr)));
+            RECT visible{};
+            if (IntersectRect(&visible, &dirty, &m_selRect)) {
+                g.SetClip(Gdiplus::Rect(visible.left, visible.top, RectWidth(visible), RectHeight(visible)));
+                for (int i = 0; i < static_cast<int>(m_annotations.size()); ++i) {
+                    if (i == m_editingTextAnnIdx) continue;
+                    const auto& a = m_annotations[i];
+                    if (a.type == ToolType::Mosaic && !EqualRect(&visible, &m_selRect)) {
+                        RECT bounds = GetAnnotationBounds(a), intersection{};
+                        // 笔迹拖出画布时，负坐标向零取整，网格对齐和相邻块最多再占两格。
+                        int pad = 2 * (std::max)(6, a.strokeWidth);
+                        InflateRect(&bounds, pad, pad);
+                        if (!IntersectRect(&intersection, &visible, &bounds)) continue;
+                    }
+                    DrawAnnotation(g, a, m_screen, 0, 0);
+                }
+                if (m_isDrawing) {
+                    DrawAnnotation(g, m_currentDraw, m_screen, 0, 0);
+                    if (m_currentDraw.type == ToolType::Mosaic && m_currentDraw.mosaicMode == MosaicMode::Rect) {
+                        RECT mr = NormalizeRect(m_currentDraw.start, m_currentDraw.end);
+                        if (RectWidth(mr) >= 1 && RectHeight(mr) >= 1) {
+                            Gdiplus::Pen guidePen(Gdiplus::Color(210, 56, 189, 248), 1.3f * m_scale);
+                            guidePen.SetDashStyle(Gdiplus::DashStyleDash);
+                            g.DrawRectangle(&guidePen,
+                                            static_cast<float>(mr.left), static_cast<float>(mr.top),
+                                            static_cast<float>(RectWidth(mr)), static_cast<float>(RectHeight(mr)));
+                        }
                     }
                 }
+                g.SetClip(Gdiplus::Rect(dirty.left, dirty.top, RectWidth(dirty), RectHeight(dirty)));
             }
-            g.ResetClip();
 
             // 在裁剪外绘制悬停提示与选中选框/手柄（避免贴边手柄被裁切）
             if (!m_isDrawing && !m_textEdit) {
@@ -895,10 +919,15 @@ private:
             g.MeasureString(szText, -1, &font, Gdiplus::PointF(0, 0), &measure);
             int badgeW = static_cast<int>(measure.Width + 14 * m_scale);
             int badgeH = static_cast<int>(measure.Height + 6 * m_scale);
-            int bx = activeRect.left;
-            int by = activeRect.top - badgeH - static_cast<int>(6 * m_scale);
-            if (by < 6) by = activeRect.top + static_cast<int>(6 * m_scale);
-            bx = (std::max)(6, (std::min)(bx, m_screen.vw - badgeW - 6));
+            const int pad = int(6 * m_scale);
+            int bx = layout::Fit(activeRect.left, badgeW, m_work.left + pad, m_work.right - pad);
+            int by = activeRect.top - badgeH - pad;
+            RECT badge{bx, by, bx + badgeW, by + badgeH}, overlap{};
+            if (by < m_work.top + pad || IntersectRect(&overlap, &badge, &m_toolbarRect) ||
+                IntersectRect(&overlap, &badge, &m_subBarRect)) {
+                by = activeRect.top + pad;
+            }
+            by = layout::Fit(by, badgeH, m_work.top + pad, m_work.bottom - pad);
 
             Gdiplus::GraphicsPath bp;
             AddRoundedRectPath(bp, static_cast<float>(bx), static_cast<float>(by),
@@ -924,7 +953,8 @@ private:
                        (m_phase == Phase::Selecting) ||
                        (m_dragMode >= DragMode::ResizeTL && m_dragMode <= DragMode::ResizeL);
         if (showMag) {
-            DrawMagnifier(g, m_screen, m_cursorLocal, m_scale, m_colorRgbMode);
+            if (m_phase == Phase::Editing) UpdatePointerDisplay();
+            DrawMagnifier(g, m_screen, m_cursorLocal, m_pointerScreen.scale, m_colorRgbMode, m_pointerScreen.work);
         }
 
         // 7. 顶部轻量提示条（仅悬停态或临时 Toast）
@@ -935,28 +965,18 @@ private:
             DrawTopHintBanner(g, tip);
         }
 
-        // 一次性翻页到屏幕（零闪烁）
-        HDC hdc = GetDC(m_hwnd);
-        BitBlt(hdc, 0, 0, m_screen.vw, m_screen.vh, m_backDC, 0, 0, SRCCOPY);
-        ReleaseDC(m_hwnd, hdc);
     }
 
     void DrawTopHintBanner(Gdiplus::Graphics& g, const std::wstring& text) {
-        // 定位到当前鼠标所在显示器的顶部居中
-        POINT screenCur = { m_screen.vx + m_cursorLocal.x, m_screen.vy + m_cursorLocal.y };
-        HMONITOR hMon = MonitorFromPoint(screenCur, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi = {};
-        mi.cbSize = sizeof(mi);
-        GetMonitorInfoW(hMon, &mi);
-        int monCenterX = (mi.rcMonitor.left + mi.rcMonitor.right) / 2 - m_screen.vx;
-        int monTopY = mi.rcMonitor.top - m_screen.vy + static_cast<int>(16 * m_scale);
+        int monCenterX = (m_work.left + m_work.right) / 2;
+        int monTopY = m_work.top + static_cast<int>(16 * m_scale);
 
         Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
         Gdiplus::Font font(&ff, 12.5f * m_scale, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
         Gdiplus::RectF mr;
         g.MeasureString(text.c_str(), -1, &font, Gdiplus::PointF(0, 0), &mr);
 
-        float w = mr.Width + 28 * m_scale;
+        float w = (std::min)(mr.Width + 28 * m_scale, float(RectWidth(m_work) - 8));
         float h = mr.Height + 12 * m_scale;
         float x = monCenterX - w * 0.5f;
         float y = static_cast<float>(monTopY);
@@ -1035,31 +1055,6 @@ private:
                 float sx = static_cast<float>(b.rect.right) + 5.0f * m_scale;
                 g.DrawLine(&sepPen, sx, b.rect.top + 5 * m_scale, sx, b.rect.bottom - 5 * m_scale);
             }
-        }
-
-        // 悬停按钮文字提示
-        if (m_hoverBtnIdx >= 0 && m_hoverBtnIdx < static_cast<int>(m_toolbarBtns.size())) {
-            const auto& hb = m_toolbarBtns[m_hoverBtnIdx];
-            Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
-            Gdiplus::Font font(&ff, 11.5f * m_scale, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::RectF mr;
-            g.MeasureString(hb.tooltip, -1, &font, Gdiplus::PointF(0, 0), &mr);
-            float tw = mr.Width + 14 * m_scale;
-            float th = mr.Height + 6 * m_scale;
-            float tx = (hb.rect.left + hb.rect.right) * 0.5f - tw * 0.5f;
-            tx = (std::max)(6.0f, (std::min)(tx, static_cast<float>(m_screen.vw) - tw - 6.0f));
-            float ty = static_cast<float>(m_toolbarRect.top) - th - 6 * m_scale;
-            if (ty < 6.0f) ty = static_cast<float>(m_toolbarRect.bottom) + 6 * m_scale;
-
-            Gdiplus::GraphicsPath tp;
-            AddRoundedRectPath(tp, tx, ty, tw, th, 4.0f * m_scale);
-            Gdiplus::SolidBrush tbg(Gdiplus::Color(235, 15, 18, 26));
-            Gdiplus::SolidBrush ttxt(Gdiplus::Color(255, 240, 245, 255));
-            g.FillPath(&tbg, &tp);
-            Gdiplus::StringFormat sf;
-            sf.SetAlignment(Gdiplus::StringAlignmentCenter);
-            sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-            g.DrawString(hb.tooltip, -1, &font, Gdiplus::RectF(tx, ty, tw, th), &sf, &ttxt);
         }
 
         // 二级属性栏（粗细圆点 + 颜色色块）
@@ -1187,44 +1182,48 @@ private:
                     }
                 }
 
-                // 二级栏按钮悬停文字提示
-                const RECT* tipAnchor = nullptr;
-                const wchar_t* tip = nullptr;
-                if (m_hoverMosaicModeIdx >= 0 && m_hoverMosaicModeIdx < static_cast<int>(m_mosaicModeRects.size())) {
-                    tipAnchor = &m_mosaicModeRects[m_hoverMosaicModeIdx];
-                    tip = (m_hoverMosaicModeIdx == 0) ? L"涂抹区域" : L"矩形框选";
-                } else if (m_hoverMosaicStyleIdx >= 0 && m_hoverMosaicStyleIdx < static_cast<int>(m_mosaicStyleRects.size())) {
-                    tipAnchor = &m_mosaicStyleRects[m_hoverMosaicStyleIdx];
-                    tip = (m_hoverMosaicStyleIdx == 0) ? L"像素马赛克" : L"高斯模糊";
-                }
-                if (tipAnchor && tip) {
-                    Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
-                    Gdiplus::Font font(&ff, 11.5f * m_scale, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-                    Gdiplus::RectF mr;
-                    g.MeasureString(tip, -1, &font, Gdiplus::PointF(0, 0), &mr);
-                    float tw = mr.Width + 14 * m_scale;
-                    float th = mr.Height + 6 * m_scale;
-                    float tx = (tipAnchor->left + tipAnchor->right) * 0.5f - tw * 0.5f;
-                    tx = (std::max)(6.0f, (std::min)(tx, static_cast<float>(m_screen.vw) - tw - 6.0f));
-                    bool subBelow = (m_subBarRect.top >= m_toolbarRect.bottom);
-                    float ty = subBelow
-                        ? (static_cast<float>(m_subBarRect.bottom) + 6 * m_scale)
-                        : (static_cast<float>(m_subBarRect.top) - th - 6 * m_scale);
-                    if (ty + th > m_screen.vh - 6.0f) ty = static_cast<float>(m_subBarRect.top) - th - 6 * m_scale;
-                    if (ty < 6.0f) ty = static_cast<float>(m_subBarRect.bottom) + 6 * m_scale;
-
-                    Gdiplus::GraphicsPath tp;
-                    AddRoundedRectPath(tp, tx, ty, tw, th, 4.0f * m_scale);
-                    Gdiplus::SolidBrush tbg(Gdiplus::Color(235, 15, 18, 26));
-                    Gdiplus::SolidBrush ttxt(Gdiplus::Color(255, 240, 245, 255));
-                    g.FillPath(&tbg, &tp);
-                    Gdiplus::StringFormat sf;
-                    sf.SetAlignment(Gdiplus::StringAlignmentCenter);
-                    sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-                    g.DrawString(tip, -1, &font, Gdiplus::RectF(tx, ty, tw, th), &sf, &ttxt);
-                }
             }
         }
+
+        // 统一在两栏外侧绘制提示，避免上翻时副栏盖住主栏提示。
+        const RECT* anchor = nullptr;
+        const wchar_t* tip = nullptr;
+        if (m_hoverBtnIdx >= 0 && m_hoverBtnIdx < int(m_toolbarBtns.size())) {
+            anchor = &m_toolbarBtns[m_hoverBtnIdx].rect;
+            tip = m_toolbarBtns[m_hoverBtnIdx].tooltip;
+        } else if (m_hoverMosaicModeIdx >= 0 && m_hoverMosaicModeIdx < int(m_mosaicModeRects.size())) {
+            anchor = &m_mosaicModeRects[m_hoverMosaicModeIdx];
+            tip = m_hoverMosaicModeIdx == 0 ? L"涂抹区域" : L"矩形框选";
+        } else if (m_hoverMosaicStyleIdx >= 0 && m_hoverMosaicStyleIdx < int(m_mosaicStyleRects.size())) {
+            anchor = &m_mosaicStyleRects[m_hoverMosaicStyleIdx];
+            tip = m_hoverMosaicStyleIdx == 0 ? L"像素马赛克" : L"高斯模糊";
+        }
+        if (!anchor) return;
+
+        Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
+        Gdiplus::Font font(&ff, 11.5f * m_scale, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::RectF mr;
+        g.MeasureString(tip, -1, &font, Gdiplus::PointF(0, 0), &mr);
+        int tw = int(std::ceil(mr.Width + 14 * m_scale));
+        int th = int(std::ceil(mr.Height + 6 * m_scale));
+        RECT bars{};
+        UnionRect(&bars, &m_toolbarRect, &m_subBarRect);
+        const int gap = int(6 * m_scale);
+        int tx = layout::Fit((anchor->left + anchor->right - tw) / 2, tw, m_work.left + 4, m_work.right - 4);
+        int ty = bars.top - th - gap;
+        if (ty < m_work.top + 4 || (m_subBarRect.top >= m_toolbarRect.bottom &&
+                                     bars.bottom + gap + th <= m_work.bottom - 4))
+            ty = bars.bottom + gap;
+        if (ty + th > m_work.bottom - 4) return;
+        Gdiplus::GraphicsPath tp;
+        AddRoundedRectPath(tp, float(tx), float(ty), float(tw), float(th), 4.0f * m_scale);
+        Gdiplus::SolidBrush tbg(Gdiplus::Color(235, 15, 18, 26));
+        Gdiplus::SolidBrush ttxt(Gdiplus::Color(255, 240, 245, 255));
+        g.FillPath(&tbg, &tp);
+        Gdiplus::StringFormat sf;
+        sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+        sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        g.DrawString(tip, -1, &font, Gdiplus::RectF(float(tx), float(ty), float(tw), float(th)), &sf, &ttxt);
     }
 
     // ============================================================
@@ -1235,10 +1234,28 @@ private:
             case WM_ERASEBKGND:
                 return 1;
 
+            case WM_CLOSE:
+                if (!IsSaveDialogOpen()) Close();
+                return 0;
+
+            case WM_DISPLAYCHANGE:
+                if (m_phase != Phase::Editing) {
+                    Close();
+                    return 0;
+                }
+                // 保留可导出的快照及标注，禁止继续从改变后的桌面采集长图。
+                m_displayChanged = true;
+                m_pointerScreen = m_selectionScreen = {};
+                SetWindowPos(m_hwnd, nullptr, m_screen.vx, m_screen.vy, m_screen.vw, m_screen.vh,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+                ShowHint(L"显示布局已变化，当前截图仍可保存");
+                return 0;
+
             case WM_PAINT: {
                 PAINTSTRUCT ps;
                 HDC hdc = BeginPaint(m_hwnd, &ps);
-                if (m_backDC) {
+                if (m_backDC && m_srcDC && !IsRectEmpty(&ps.rcPaint)) {
+                    PaintOverlay(ps.rcPaint);
                     BitBlt(hdc, ps.rcPaint.left, ps.rcPaint.top,
                            ps.rcPaint.right - ps.rcPaint.left,
                            ps.rcPaint.bottom - ps.rcPaint.top,
@@ -1265,6 +1282,7 @@ private:
             case WM_CAPTURECHANGED: {
                 if (m_phase == Phase::Selecting) {
                     m_phase = Phase::Hovering;
+                    UpdateHoverWindow(m_cursorLocal);
                 }
                 if (m_annDragHandle != AnnHandle::None) {
                     if (m_annDragMoved && m_selectedAnnIdx >= 0 &&
@@ -1280,6 +1298,7 @@ private:
                 m_isDrawing = false;
                 m_pressedToolbarBtn = -1;
                 m_rbuttonDown = false;
+                Redraw();
                 return 0;
             }
 
@@ -1363,7 +1382,7 @@ private:
                                 m_sizeIdx = i;
                                 if (m_textEdit) {
                                     // 同步更新正在输入的字号（先切换新字体再释放旧句柄，避免悬空 GDI 句柄）
-                                    int fontPx = static_cast<int>(kFontPresets[m_sizeIdx] * m_scale);
+                                    int fontPx = static_cast<int>(kFontPresets[m_sizeIdx] * m_textScale);
                                     HFONT newFont = CreateFontW(-fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                                                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
@@ -1377,7 +1396,7 @@ private:
                                 } else if (m_selectedAnnIdx >= 0 && m_selectedAnnIdx < static_cast<int>(m_annotations.size())) {
                                     auto& ann = m_annotations[m_selectedAnnIdx];
                                     if (ann.type == ToolType::Text) {
-                                        int newFs = static_cast<int>(kFontPresets[m_sizeIdx] * m_scale);
+                                        int newFs = static_cast<int>(kFontPresets[m_sizeIdx] * m_textScale);
                                         if (ann.fontSize != newFs) {
                                             PushCurrentToUndo();
                                             ann.fontSize = newFs;
@@ -1570,11 +1589,24 @@ private:
 
             case WM_MOUSEMOVE: {
                 POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+                POINT prev = m_cursorLocal;
                 m_cursorLocal = pt;
 
                 if (m_phase == Phase::Hovering) {
+                    const RECT oldWindow = m_hoverWinRect;
+                    const HMONITOR oldMonitor = m_pointerScreen.monitor;
                     UpdateHoverWindow(pt);
-                    Redraw();
+                    UpdatePointerDisplay();
+                    if (oldMonitor != m_pointerScreen.monitor || !EqualRect(&oldWindow, &m_hoverWinRect)) {
+                        Redraw();
+                    } else {
+                        const auto before = PlaceMagnifier(prev, m_scale, m_work);
+                        const auto after = PlaceMagnifier(pt, m_scale, m_work);
+                        RECT dirty{};
+                        UnionRect(&dirty, &before.box, &after.box);
+                        InflateRect(&dirty, 4, 4); // 外框和阴影
+                        InvalidateRect(m_hwnd, &dirty, FALSE);
+                    }
                     return 0;
                 }
 
@@ -1729,6 +1761,8 @@ private:
                                 std::abs(clamped.x - m_currentDraw.points.back().x) >= 2 ||
                                 std::abs(clamped.y - m_currentDraw.points.back().y) >= 2) {
                                 m_currentDraw.points.push_back(clamped);
+                            } else {
+                                return 0;
                             }
                         } else {
                             if (GetKeyState(VK_SHIFT) & 0x8000) {
@@ -1804,7 +1838,13 @@ private:
                     if (prevBtn != m_hoverBtnIdx || prevCol != m_hoverColorIdx || prevSz != m_hoverSizeIdx ||
                         prevMosaicMode != m_hoverMosaicModeIdx || prevMosaicStyle != m_hoverMosaicStyleIdx ||
                         prevHoverAnn != m_hoverAnnIdx || prevHoverHandle != m_hoverAnnHandle) {
-                        Redraw();
+                        if (prevHoverAnn != m_hoverAnnIdx || prevHoverHandle != m_hoverAnnHandle) {
+                            Redraw();
+                        } else {
+                            // 仅按钮悬停变化。覆盖新旧提示、阴影，不重算无关区域的模糊。
+                            const RECT dirty = ToolbarDamage();
+                            InvalidateRect(m_hwnd, &dirty, FALSE);
+                        }
                     }
                 }
                 return 0;
@@ -1825,7 +1865,6 @@ private:
                 }
 
                 if (m_phase == Phase::Selecting) {
-                    ReleaseCapture();
                     POINT endPt = pt;
                     if (GetKeyState(VK_SHIFT) & 0x8000) {
                         int dx = endPt.x - m_selectAnchor.x;
@@ -1848,6 +1887,8 @@ private:
                     } else {
                         m_phase = Phase::Hovering;
                     }
+                    // ReleaseCapture 会同步触发 WM_CAPTURECHANGED，先固定按下时高亮的窗口。
+                    ReleaseCapture();
                     Redraw();
                     return 0;
                 }
@@ -1949,6 +1990,10 @@ private:
                     return 0;
                 }
                 if (m_phase == Phase::Editing) {
+                    if (m_displayChanged) {
+                        Close();
+                        return 0;
+                    }
                     // 微信/QQ 肌肉记忆：选区后右键一次取消选区重选，未选区时右键直接退出
                     m_phase = Phase::Hovering;
                     m_tool = ToolType::None;
@@ -1989,7 +2034,8 @@ private:
                     return 0;
                 }
                 if (ctrl && wParam == 'Z') {
-                    ActionUndo();
+                    if (shift) ActionRedo();
+                    else ActionUndo();
                     return 0;
                 }
                 if (ctrl && wParam == 'Y') {
@@ -2023,10 +2069,9 @@ private:
                     } else {
                         swprintf_s(colorStr, L"#%02X%02X%02X", r, gr, b);
                     }
-                    CopyTextToClipboard(m_hwnd, colorStr);
-                    m_toastText = std::wstring(L"已复制色值 ") + colorStr + L" 到剪贴板";
-                    SetTimer(m_hwnd, 2, 1500, nullptr);
-                    Redraw();
+                    if (CopyTextToClipboard(m_hwnd, colorStr))
+                        ShowHint(std::wstring(L"已复制色值 ") + colorStr + L" 到剪贴板");
+                    else ShowHint(L"复制失败，请重试");
                     return 0;
                 }
                 if (wParam == 'O' && !ctrl && m_phase == Phase::Editing && !m_textEdit && IsNativeOcrAvailable()) {
@@ -2108,7 +2153,11 @@ private:
     HDC m_srcDC = nullptr;
     HGDIOBJ m_srcOld = nullptr;
 
+    Display m_selectionScreen, m_pointerScreen;
+    RECT m_work{};
     float m_scale = 1.0f;
+    float m_textScale = 1.0f; // 画布字号在本次截图期间固定，独立于工具栏 DPI。
+    bool m_displayChanged = false;
     Phase m_phase = Phase::Hovering;
     DragMode m_dragMode = DragMode::None;
     POINT m_cursorLocal = {};

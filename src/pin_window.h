@@ -31,7 +31,8 @@ public:
         if (!bmp) return nullptr;
         RegisterClassIfNeeded(hInst);
 
-        auto* self = new PinWindow(std::move(bmp));
+        auto* self = new(std::nothrow) PinWindow(std::move(bmp));
+        if (!self) return nullptr;
 
         // 若图片尺寸（如长截图）超过当前显示器工作区 85%，自动按比例缩小初始显示窗口
         POINT pt = { screenX, screenY };
@@ -64,12 +65,13 @@ public:
             winX, winY, w, h,
             nullptr, nullptr, hInst, self);
 
-        if (!hwnd) {
+        if (!hwnd || !SetLayeredWindowAttributes(hwnd, 0, self->m_alpha, LWA_ALPHA)) {
+            if (hwnd) DestroyWindow(hwnd);
             delete self;
             return nullptr;
         }
 
-        SetLayeredWindowAttributes(hwnd, 0, self->m_alpha, LWA_ALPHA);
+        self->m_created = true;
         s_instances.push_back(self);
         return self;
     }
@@ -158,6 +160,14 @@ private:
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 
+    void CopyImageToClipboard() {
+        if (CopyGdipBitmapToClipboard(m_hwnd, m_bmp.get())) {
+            FlashCopyFeedback();
+        } else {
+            NotifyUser(L"复制失败，请重试。");
+        }
+    }
+
     void SetClickThrough(bool enable) {
         if (m_clickThrough == enable || !m_hwnd) return;
         m_clickThrough = enable;
@@ -201,7 +211,26 @@ private:
         DestroyMenu(hMenu);
     }
 
+    void PaintImage(HDC dc, int cw, int ch) {
+        Gdiplus::Graphics g(dc);
+        const int w = cw - kBorder * 2, h = ch - kBorder * 2;
+        const bool original = w == static_cast<int>(m_origW) && h == static_cast<int>(m_origH);
+        g.SetInterpolationMode(original ? Gdiplus::InterpolationModeNearestNeighbor
+                                        : Gdiplus::InterpolationModeHighQualityBicubic);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        Gdiplus::Color borderCol = m_flashTicks > 0
+            ? Gdiplus::Color(255, 34, 197, 94)
+            : (m_clickThrough
+                ? Gdiplus::Color(255, 245, 158, 11)
+                : (m_hovered ? Gdiplus::Color(255, 56, 189, 248) : Gdiplus::Color(255, 37, 99, 235)));
+        Gdiplus::SolidBrush borderBr(borderCol);
+        g.FillRectangle(&borderBr, 0, 0, cw, ch);
+        g.DrawImage(m_bmp.get(), kBorder, kBorder, w, h);
+    }
+
     LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (IsSaveDialogOpen() && (msg == WM_CLOSE || msg == WM_COMMAND || msg == WM_KEYDOWN ||
+                                   msg == WM_MBUTTONUP || msg == WM_RBUTTONUP)) return 0;
         switch (msg) {
             case WM_PAINT: {
                 PAINTSTRUCT ps;
@@ -212,30 +241,18 @@ private:
                 int ch = rc.bottom - rc.top;
 
                 HDC memDC = CreateCompatibleDC(hdc);
-                HBITMAP memBmp = CreateCompatibleBitmap(hdc, cw, ch);
-                HGDIOBJ old = SelectObject(memDC, memBmp);
-
-                Gdiplus::Graphics g(memDC);
-                g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-                g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-
-                // 边框颜色：复制闪绿 / 穿透琥珀黄 / 悬停亮蓝 / 默认科技蓝
-                Gdiplus::Color borderCol = m_flashTicks > 0
-                    ? Gdiplus::Color(255, 34, 197, 94)
-                    : (m_clickThrough
-                        ? Gdiplus::Color(255, 245, 158, 11)
-                        : (m_hovered ? Gdiplus::Color(255, 56, 189, 248) : Gdiplus::Color(255, 37, 99, 235)));
-                Gdiplus::SolidBrush borderBr(borderCol);
-                g.FillRectangle(&borderBr, 0, 0, cw, ch);
-
-                if (m_bmp) {
-                    g.DrawImage(m_bmp.get(), kBorder, kBorder, cw - kBorder * 2, ch - kBorder * 2);
+                HBITMAP memBmp = memDC ? CreateCompatibleBitmap(hdc, cw, ch) : nullptr;
+                HGDIOBJ old = memBmp ? SelectObject(memDC, memBmp) : nullptr;
+                if (old) {
+                    PaintImage(memDC, cw, ch);
+                    BitBlt(hdc, 0, 0, cw, ch, memDC, 0, 0, SRCCOPY);
+                    SelectObject(memDC, old);
+                } else {
+                    // 超长贴图放大时，后备位图可能分配失败，改为直接绘制可见区。
+                    PaintImage(hdc, cw, ch);
                 }
-
-                BitBlt(hdc, 0, 0, cw, ch, memDC, 0, 0, SRCCOPY);
-                SelectObject(memDC, old);
-                DeleteObject(memBmp);
-                DeleteDC(memDC);
+                if (memBmp) DeleteObject(memBmp);
+                if (memDC) DeleteDC(memDC);
                 EndPaint(m_hwnd, &ps);
                 return 0;
             }
@@ -287,9 +304,7 @@ private:
                 return 0;
 
             case WM_LBUTTONDBLCLK:
-                if (CopyGdipBitmapToClipboard(m_hwnd, m_bmp.get())) {
-                    FlashCopyFeedback();
-                }
+                CopyImageToClipboard();
                 return 0;
 
             case WM_MBUTTONDOWN:
@@ -330,9 +345,7 @@ private:
                     DestroyWindow(m_hwnd);
                     return 0;
                 } else if (ctrl && wParam == 'C') {
-                    if (CopyGdipBitmapToClipboard(m_hwnd, m_bmp.get())) {
-                        FlashCopyFeedback();
-                    }
+                    CopyImageToClipboard();
                     return 0;
                 } else if (ctrl && wParam == 'S') {
                     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -352,15 +365,16 @@ private:
             case WM_COMMAND: {
                 UINT cmd = LOWORD(wParam);
                 if (cmd == IDM_PIN_COPY) {
-                    if (CopyGdipBitmapToClipboard(m_hwnd, m_bmp.get())) {
-                        FlashCopyFeedback();
-                    }
+                    CopyImageToClipboard();
                 } else if (cmd == IDM_PIN_SAVE) {
                     SaveGdipBitmapWithDialog(m_hwnd, m_bmp.get());
                 } else if (cmd == IDM_PIN_OCR) {
                     std::wstring text;
                     if (RecognizeBitmapText(m_bmp.get(), text) && !text.empty()) {
-                        CopyTextToClipboard(m_hwnd, text);
+                        if (!CopyTextToClipboard(m_hwnd, text)) {
+                            NotifyUser(L"OCR 识别成功，但复制失败，请重试。");
+                            return 0;
+                        }
                         FlashCopyFeedback();
                         std::wstring preview = text.size() > 60 ? (text.substr(0, 60) + L"...") : text;
                         NotifyUser(L"OCR 识别成功（已复制到剪贴板）：\n" + preview);
@@ -396,7 +410,8 @@ private:
             case WM_NCDESTROY:
                 SetWindowLongPtrW(m_hwnd, GWLP_USERDATA, 0);
                 m_hwnd = nullptr;
-                delete this;
+                // CreateWindowExW 也可能在创建失败时发来此消息，此时由 Create 释放。
+                if (m_created) delete this;
                 return 0;
         }
         return DefWindowProcW(m_hwnd, msg, wParam, lParam);
@@ -417,6 +432,7 @@ private:
     }
 
     HWND m_hwnd = nullptr;
+    bool m_created = false;
     std::unique_ptr<Gdiplus::Bitmap> m_bmp;
     UINT m_origW = 0;
     UINT m_origH = 0;

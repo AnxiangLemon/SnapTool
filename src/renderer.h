@@ -1,21 +1,19 @@
 #pragma once
 
 #include "common.h"
+#include <new>
 
 namespace snap {
 
 // ============================================================
 // 标注渲染（同时支持全屏实时预览 offset=(0,0) 与裁剪导出 offset=(sel.left, sel.top)）
 // ============================================================
-inline void DrawMosaicBlock(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
-                            int bx, int by, int blockSize, int ox, int oy) {
-    if (!screen.HasPixels()) return;
+inline bool DrawMosaicBlock(Gdiplus::Graphics& g, Gdiplus::SolidBrush& brush,
+                            const ScreenCaptureData& screen, int bx, int by, int blockSize, int ox, int oy) {
     int x0 = bx * blockSize;
     int y0 = by * blockSize;
     int x1 = (std::min)(x0 + blockSize, screen.vw);
     int y1 = (std::min)(y0 + blockSize, screen.vh);
-    if (x0 >= screen.vw || y0 >= screen.vh || x1 <= x0 || y1 <= y0) return;
-
     uint64_t sumR = 0, sumG = 0, sumB = 0, cnt = 0;
     for (int y = y0; y < y1; ++y) {
         const uint32_t* row = screen.pixels + static_cast<size_t>(y) * screen.vw;
@@ -27,33 +25,43 @@ inline void DrawMosaicBlock(Gdiplus::Graphics& g, const ScreenCaptureData& scree
             ++cnt;
         }
     }
-    if (cnt == 0) return;
-    Gdiplus::SolidBrush br(Gdiplus::Color(255,
-                                          static_cast<BYTE>(sumR / cnt),
-                                          static_cast<BYTE>(sumG / cnt),
-                                          static_cast<BYTE>(sumB / cnt)));
-    g.FillRectangle(&br, x0 - ox, y0 - oy, x1 - x0, y1 - y0);
+    if (cnt == 0) return true;
+    Gdiplus::Color color(255, static_cast<BYTE>(sumR / cnt),
+                        static_cast<BYTE>(sumG / cnt), static_cast<BYTE>(sumB / cnt));
+    return brush.SetColor(color) == Gdiplus::Ok &&
+           g.FillRectangle(&brush, x0 - ox, y0 - oy, x1 - x0, y1 - y0) == Gdiplus::Ok;
 }
 
-inline void DrawMosaicRect(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
+inline bool DrawMaskBitmap(Gdiplus::Graphics& g, Gdiplus::Bitmap* bmp, int x, int y, int w, int h) {
+    auto prevSmooth = g.GetSmoothingMode();
+    auto prevInterp = g.GetInterpolationMode();
+    g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
+    g.SetInterpolationMode(Gdiplus::InterpolationModeNearestNeighbor);
+    auto status = g.DrawImage(bmp, x, y, w, h);
+    g.SetInterpolationMode(prevInterp);
+    g.SetSmoothingMode(prevSmooth);
+    return status == Gdiplus::Ok && g.GetLastStatus() == Gdiplus::Ok;
+}
+
+inline bool DrawMosaicRect(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
                            const RECT& rect, int blockSize, int ox, int oy) {
-    if (!screen.HasPixels()) return;
+    if (!screen.HasPixels()) return false;
     int x0 = (std::max)(0, static_cast<int>(rect.left));
     int y0 = (std::max)(0, static_cast<int>(rect.top));
     int x1 = (std::min)(screen.vw, static_cast<int>(rect.right));
     int y1 = (std::min)(screen.vh, static_cast<int>(rect.bottom));
     int w = x1 - x0;
     int h = y1 - y0;
-    if (w <= 0 || h <= 0) return;
+    if (w <= 0 || h <= 0) return true;
 
     blockSize = (std::max)(6, blockSize);
     Gdiplus::Bitmap tmp(w, h, PixelFormat32bppARGB);
-    if (tmp.GetLastStatus() != Gdiplus::Ok) return;
+    if (tmp.GetLastStatus() != Gdiplus::Ok) return false;
 
     Gdiplus::Rect lockRc(0, 0, w, h);
     Gdiplus::BitmapData bd = {};
     if (tmp.LockBits(&lockRc, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &bd) != Gdiplus::Ok) {
-        return;
+        return false;
     }
 
     auto* dstBase = static_cast<uint8_t*>(bd.Scan0);
@@ -84,15 +92,7 @@ inline void DrawMosaicRect(Gdiplus::Graphics& g, const ScreenCaptureData& screen
             }
         }
     }
-    tmp.UnlockBits(&bd);
-
-    auto prevSmooth = g.GetSmoothingMode();
-    auto prevInterp = g.GetInterpolationMode();
-    g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
-    g.SetInterpolationMode(Gdiplus::InterpolationModeNearestNeighbor);
-    g.DrawImage(&tmp, x0 - ox, y0 - oy, w, h);
-    g.SetInterpolationMode(prevInterp);
-    g.SetSmoothingMode(prevSmooth);
+    return tmp.UnlockBits(&bd) == Gdiplus::Ok && DrawMaskBitmap(g, &tmp, x0 - ox, y0 - oy, w, h);
 }
 
 // ============================================================
@@ -137,14 +137,13 @@ inline void BoxBlurHorizontal(const uint32_t* src, uint32_t* dst, int w, int h, 
     }
 }
 
-inline void BoxBlurVertical(const uint32_t* src, uint32_t* dst, int w, int h, int radius) {
+inline void BoxBlurVertical(const uint32_t* src, uint32_t* dst, int w, int h, int radius, uint32_t* sumR) {
     if (w <= 0 || h <= 0 || radius <= 0) return;
     const int win = radius * 2 + 1;
     const uint32_t inv = ((1u << 20) + static_cast<uint32_t>(win) / 2u) / static_cast<uint32_t>(win);
 
-    std::vector<uint32_t> sumR(static_cast<size_t>(w));
-    std::vector<uint32_t> sumG(static_cast<size_t>(w));
-    std::vector<uint32_t> sumB(static_cast<size_t>(w));
+    auto* sumG = sumR + w;
+    auto* sumB = sumG + w;
 
     const uint32_t* firstRow = src;
     const uint32_t* lastRow = src + static_cast<size_t>(h - 1) * w;
@@ -219,8 +218,12 @@ inline std::unique_ptr<Gdiplus::Bitmap> BuildBlurredRegionBitmap(
     int bh = downsample ? ((sh + 1) / 2) : sh;
     int workRadius = downsample ? (std::max)(2, (blurRadius + 1) / 2) : blurRadius;
 
-    std::vector<uint32_t> bufA(static_cast<size_t>(bw) * bh);
-    std::vector<uint32_t> bufB(static_cast<size_t>(bw) * bh);
+    // 两张中间图和三行通道累加值只分配一次，内存不足时中止遮挡导出。
+    const size_t area = static_cast<size_t>(bw) * bh;
+    std::unique_ptr<uint32_t[]> work(new(std::nothrow) uint32_t[2 * area + 3 * bw]);
+    if (!work) return nullptr;
+    auto* bufA = work.get();
+    auto* bufB = bufA + area;
 
     if (downsample) {
         for (int y = 0; y < bh; ++y) {
@@ -228,7 +231,7 @@ inline std::unique_ptr<Gdiplus::Bitmap> BuildBlurredRegionBitmap(
             int yB = (std::min)(sy1 - 1, yA + 1);
             const uint32_t* rA = screen.pixels + static_cast<size_t>(yA) * screen.vw;
             const uint32_t* rB = screen.pixels + static_cast<size_t>(yB) * screen.vw;
-            uint32_t* dRow = bufA.data() + static_cast<size_t>(y) * bw;
+            uint32_t* dRow = bufA + static_cast<size_t>(y) * bw;
             for (int x = 0; x < bw; ++x) {
                 int xA = sx0 + x * 2;
                 int xB = (std::min)(sx1 - 1, xA + 1);
@@ -242,15 +245,15 @@ inline std::unique_ptr<Gdiplus::Bitmap> BuildBlurredRegionBitmap(
     } else {
         for (int y = 0; y < bh; ++y) {
             const uint32_t* sRow = screen.pixels + static_cast<size_t>(sy0 + y) * screen.vw + sx0;
-            uint32_t* dRow = bufA.data() + static_cast<size_t>(y) * bw;
+            uint32_t* dRow = bufA + static_cast<size_t>(y) * bw;
             memcpy(dRow, sRow, static_cast<size_t>(bw) * sizeof(uint32_t));
         }
     }
 
     // 3 次可分离 Box Blur（数学收敛于高斯核）
     for (int pass = 0; pass < 3; ++pass) {
-        BoxBlurHorizontal(bufA.data(), bufB.data(), bw, bh, workRadius);
-        BoxBlurVertical(bufB.data(), bufA.data(), bw, bh, workRadius);
+        BoxBlurHorizontal(bufA, bufB, bw, bh, workRadius);
+        BoxBlurVertical(bufB, bufA, bw, bh, workRadius, bufB + area);
     }
 
     auto out = std::make_unique<Gdiplus::Bitmap>(outW, outH, PixelFormat32bppARGB);
@@ -268,7 +271,7 @@ inline std::unique_ptr<Gdiplus::Bitmap> BuildBlurredRegionBitmap(
 
     if (!downsample) {
         for (int y = 0; y < outH; ++y) {
-            const uint32_t* sRow = bufA.data() + static_cast<size_t>(cropY + y) * bw + cropX;
+            const uint32_t* sRow = bufA + static_cast<size_t>(cropY + y) * bw + cropX;
             auto* dRow = reinterpret_cast<uint32_t*>(dstBase + static_cast<size_t>(y) * bd.Stride);
             memcpy(dRow, sRow, static_cast<size_t>(outW) * sizeof(uint32_t));
         }
@@ -281,8 +284,8 @@ inline std::unique_ptr<Gdiplus::Bitmap> BuildBlurredRegionBitmap(
             int wy = static_cast<int>((std::max)(0.0f, (std::min)(1.0f, fy - static_cast<float>(iy0))) * 256.0f + 0.5f);
             int iwy = 256 - wy;
 
-            const uint32_t* r0 = bufA.data() + static_cast<size_t>(iy0) * bw;
-            const uint32_t* r1 = bufA.data() + static_cast<size_t>(iy1) * bw;
+            const uint32_t* r0 = bufA + static_cast<size_t>(iy0) * bw;
+            const uint32_t* r1 = bufA + static_cast<size_t>(iy1) * bw;
             auto* dRow = reinterpret_cast<uint32_t*>(dstBase + static_cast<size_t>(y) * bd.Stride);
 
             for (int x = 0; x < outW; ++x) {
@@ -304,33 +307,25 @@ inline std::unique_ptr<Gdiplus::Bitmap> BuildBlurredRegionBitmap(
             }
         }
     }
-    out->UnlockBits(&bd);
+    if (out->UnlockBits(&bd) != Gdiplus::Ok) return nullptr;
     return out;
 }
 
-inline void DrawBlurRect(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
+inline bool DrawBlurRect(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
                          const RECT& rect, int strokeWidth, int ox, int oy) {
     int x0 = (std::max)(0, static_cast<int>(rect.left));
     int y0 = (std::max)(0, static_cast<int>(rect.top));
     int x1 = (std::min)(screen.vw, static_cast<int>(rect.right));
     int y1 = (std::min)(screen.vh, static_cast<int>(rect.bottom));
-    if (x1 <= x0 || y1 <= y0) return;
+    if (x1 <= x0 || y1 <= y0) return true;
 
     auto blurBmp = BuildBlurredRegionBitmap(screen, x0, y0, x1, y1, BlurRadiusFromStroke(strokeWidth));
-    if (!blurBmp) return;
-
-    auto prevSmooth = g.GetSmoothingMode();
-    auto prevInterp = g.GetInterpolationMode();
-    g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
-    g.SetInterpolationMode(Gdiplus::InterpolationModeNearestNeighbor);
-    g.DrawImage(blurBmp.get(), x0 - ox, y0 - oy, x1 - x0, y1 - y0);
-    g.SetInterpolationMode(prevInterp);
-    g.SetSmoothingMode(prevSmooth);
+    return blurBmp && DrawMaskBitmap(g, blurBmp.get(), x0 - ox, y0 - oy, x1 - x0, y1 - y0);
 }
 
-inline void DrawBlurBrush(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
+inline bool DrawBlurBrush(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
                           const std::vector<POINT>& points, int strokeWidth, int ox, int oy) {
-    if (points.empty() || !screen.HasPixels()) return;
+    if (points.empty()) return true;
     int blockSize = (std::max)(6, strokeWidth);
     float brushW = static_cast<float>(blockSize * 3);
     int pad = static_cast<int>(std::ceil(brushW * 0.5f)) + 2;
@@ -348,37 +343,32 @@ inline void DrawBlurBrush(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
     int y0 = (std::max)(0, static_cast<int>(minY) - pad);
     int x1 = (std::min)(screen.vw, static_cast<int>(maxX) + pad);
     int y1 = (std::min)(screen.vh, static_cast<int>(maxY) + pad);
-    if (x1 <= x0 || y1 <= y0) return;
+    if (x1 <= x0 || y1 <= y0) return true;
 
     auto blurBmp = BuildBlurredRegionBitmap(screen, x0, y0, x1, y1, BlurRadiusFromStroke(strokeWidth));
-    if (!blurBmp) return;
+    if (!blurBmp) return false;
 
     Gdiplus::TextureBrush texBr(blurBmp.get(), Gdiplus::WrapModeClamp);
-    texBr.TranslateTransform(static_cast<Gdiplus::REAL>(x0 - ox),
-                             static_cast<Gdiplus::REAL>(y0 - oy));
+    if (texBr.GetLastStatus() != Gdiplus::Ok ||
+        texBr.TranslateTransform(static_cast<Gdiplus::REAL>(x0 - ox),
+                                 static_cast<Gdiplus::REAL>(y0 - oy)) != Gdiplus::Ok) return false;
 
     if (points.size() == 1) {
         float r = brushW * 0.5f;
-        g.FillEllipse(&texBr,
-                      static_cast<float>(points[0].x - ox) - r,
-                      static_cast<float>(points[0].y - oy) - r,
-                      brushW, brushW);
-    } else {
-        std::vector<Gdiplus::PointF> pts;
-        pts.reserve(points.size());
-        for (const auto& pt : points) {
-            pts.push_back(Gdiplus::PointF(static_cast<float>(pt.x - ox),
-                                          static_cast<float>(pt.y - oy)));
-        }
-        Gdiplus::Pen pen(&texBr, brushW);
-        pen.SetStartCap(Gdiplus::LineCapRound);
-        pen.SetEndCap(Gdiplus::LineCapRound);
-        pen.SetLineJoin(Gdiplus::LineJoinRound);
-        g.DrawLines(&pen, pts.data(), static_cast<INT>(pts.size()));
+        return g.FillEllipse(&texBr, static_cast<float>(points[0].x - ox) - r,
+                             static_cast<float>(points[0].y - oy) - r, brushW, brushW) == Gdiplus::Ok;
     }
+    std::unique_ptr<Gdiplus::PointF[]> pts(new(std::nothrow) Gdiplus::PointF[points.size()]);
+    if (!pts) return false;
+    for (size_t i = 0; i < points.size(); ++i)
+        pts[i] = Gdiplus::PointF(static_cast<float>(points[i].x - ox), static_cast<float>(points[i].y - oy));
+    Gdiplus::Pen pen(&texBr, brushW);
+    return pen.GetLastStatus() == Gdiplus::Ok && pen.SetStartCap(Gdiplus::LineCapRound) == Gdiplus::Ok &&
+           pen.SetEndCap(Gdiplus::LineCapRound) == Gdiplus::Ok && pen.SetLineJoin(Gdiplus::LineJoinRound) == Gdiplus::Ok &&
+           g.DrawLines(&pen, pts.get(), static_cast<INT>(points.size())) == Gdiplus::Ok;
 }
 
-inline void DrawAnnotation(Gdiplus::Graphics& g, const Annotation& a,
+inline bool DrawAnnotation(Gdiplus::Graphics& g, const Annotation& a,
                            const ScreenCaptureData& screen, int ox, int oy) {
     switch (a.type) {
         case ToolType::Rect: {
@@ -453,38 +443,29 @@ inline void DrawAnnotation(Gdiplus::Graphics& g, const Annotation& a,
             break;
         }
         case ToolType::Mosaic: {
+            if (!screen.HasPixels()) return false;
             int blockSize = (std::max)(6, a.strokeWidth);
             if (a.mosaicMode == MosaicMode::Rect) {
                 RECT r = NormalizeRect(a.start, a.end);
                 if (RectWidth(r) < 1 || RectHeight(r) < 1) break;
-                if (a.mosaicStyle == MosaicStyle::Blur) {
-                    DrawBlurRect(g, screen, r, blockSize, ox, oy);
-                } else {
-                    DrawMosaicRect(g, screen, r, blockSize, ox, oy);
-                }
-                break;
+                return a.mosaicStyle == MosaicStyle::Blur
+                    ? DrawBlurRect(g, screen, r, blockSize, ox, oy)
+                    : DrawMosaicRect(g, screen, r, blockSize, ox, oy);
             }
             if (a.points.empty()) break;
             if (a.mosaicStyle == MosaicStyle::Blur) {
-                DrawBlurBrush(g, screen, a.points, blockSize, ox, oy);
-                break;
+                return DrawBlurBrush(g, screen, a.points, blockSize, ox, oy);
             }
-            int radiusBlocks = 1; // 每次覆盖约 (2*r+1) 块宽度
+            // 每个网格块用一位标记，重复涂抹时直接跳过，不再逐块扫描历史。
+            const int cols = (screen.vw - 1) / blockSize + 1;
+            const int rows = (screen.vh - 1) / blockSize + 1;
+            const size_t bytes = (static_cast<size_t>(cols) * rows + 7) / 8;
+            std::unique_ptr<uint8_t[]> drawn(new(std::nothrow) uint8_t[bytes]());
+            Gdiplus::SolidBrush brush(Gdiplus::Color(255, 0, 0, 0));
+            if (!drawn || brush.GetLastStatus() != Gdiplus::Ok) return false;
+            constexpr int radiusBlocks = 1;
             auto prevMode = g.GetSmoothingMode();
-            g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
-
-            // 去重已绘制的网格块，大幅提升性能
-            std::vector<uint64_t> drawn;
-            drawn.reserve(a.points.size() * 6);
-            auto tryPaint = [&](int bx, int by) {
-                if (bx < 0 || by < 0) return;
-                uint64_t key = (static_cast<uint64_t>(bx) << 32) | static_cast<uint32_t>(by);
-                for (uint64_t k : drawn) {
-                    if (k == key) return;
-                }
-                drawn.push_back(key);
-                DrawMosaicBlock(g, screen, bx, by, blockSize, ox, oy);
-            };
+            if (g.SetSmoothingMode(Gdiplus::SmoothingModeNone) != Gdiplus::Ok) return false;
 
             for (size_t i = 0; i < a.points.size(); ++i) {
                 POINT p0 = a.points[i];
@@ -498,7 +479,17 @@ inline void DrawAnnotation(Gdiplus::Graphics& g, const Annotation& a,
                     int cy = py / blockSize;
                     for (int dy = -radiusBlocks; dy <= radiusBlocks; ++dy) {
                         for (int dx = -radiusBlocks; dx <= radiusBlocks; ++dx) {
-                            tryPaint(cx + dx, cy + dy);
+                            int bx = cx + dx, by = cy + dy;
+                            if (bx < 0 || by < 0 || bx >= cols || by >= rows) continue;
+                            const size_t idx = static_cast<size_t>(by) * cols + bx;
+                            const uint8_t mask = static_cast<uint8_t>(1u << (idx % 8));
+                            auto& flags = drawn[idx / 8];
+                            if (flags & mask) continue;
+                            flags |= mask;
+                            if (!DrawMosaicBlock(g, brush, screen, bx, by, blockSize, ox, oy)) {
+                                g.SetSmoothingMode(prevMode);
+                                return false;
+                            }
                         }
                     }
                 }
@@ -537,7 +528,8 @@ inline void DrawAnnotation(Gdiplus::Graphics& g, const Annotation& a,
         case ToolType::Text: {
             if (a.text.empty()) break;
             Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
-            Gdiplus::Font font(&ff, static_cast<Gdiplus::REAL>(a.fontSize),
+            Gdiplus::Font font(ff.IsAvailable() ? &ff : Gdiplus::FontFamily::GenericSansSerif(),
+                               static_cast<Gdiplus::REAL>(a.fontSize),
                                Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
             auto prevHint = g.GetTextRenderingHint();
             g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
@@ -555,6 +547,7 @@ inline void DrawAnnotation(Gdiplus::Graphics& g, const Annotation& a,
         default:
             break;
     }
+    return g.GetLastStatus() == Gdiplus::Ok;
 }
 
 // 将选区 + 所有标注合成为独立的 Gdiplus::Bitmap
@@ -567,32 +560,33 @@ inline std::unique_ptr<Gdiplus::Bitmap> RenderFinalBitmap(
     if (w <= 0 || h <= 0 || !screen.HasPixels()) return nullptr;
 
     auto bmp = std::make_unique<Gdiplus::Bitmap>(w, h, PixelFormat32bppARGB);
-    if (bmp->GetLastStatus() != Gdiplus::Ok) return nullptr;
+    if (!bmp || bmp->GetLastStatus() != Gdiplus::Ok) return nullptr;
 
     // 直接拷贝选区原图像素（比 GDI BitBlt 更快更精准）
     Gdiplus::Rect lockRc(0, 0, w, h);
     Gdiplus::BitmapData bd = {};
-    if (bmp->LockBits(&lockRc, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &bd) == Gdiplus::Ok) {
-        auto* dstBase = static_cast<uint8_t*>(bd.Scan0);
-        for (int y = 0; y < h; ++y) {
-            int sy = (std::max)(0, (std::min)(static_cast<int>(selRect.top) + y, screen.vh - 1));
-            auto* dstRow = reinterpret_cast<uint32_t*>(dstBase + static_cast<size_t>(y) * bd.Stride);
-            const uint32_t* srcRow = screen.pixels + static_cast<size_t>(sy) * screen.vw;
-            for (int x = 0; x < w; ++x) {
-                int sx = (std::max)(0, (std::min)(static_cast<int>(selRect.left) + x, screen.vw - 1));
-                dstRow[x] = srcRow[sx] | 0xFF000000u;
-            }
+    if (bmp->LockBits(&lockRc, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &bd) != Gdiplus::Ok)
+        return nullptr;
+    auto* dstBase = static_cast<uint8_t*>(bd.Scan0);
+    for (int y = 0; y < h; ++y) {
+        int sy = (std::max)(0, (std::min)(static_cast<int>(selRect.top) + y, screen.vh - 1));
+        auto* dstRow = reinterpret_cast<uint32_t*>(dstBase + static_cast<size_t>(y) * bd.Stride);
+        const uint32_t* srcRow = screen.pixels + static_cast<size_t>(sy) * screen.vw;
+        for (int x = 0; x < w; ++x) {
+            int sx = (std::max)(0, (std::min)(static_cast<int>(selRect.left) + x, screen.vw - 1));
+            dstRow[x] = srcRow[sx] | 0xFF000000u;
         }
-        bmp->UnlockBits(&bd);
     }
+    if (bmp->UnlockBits(&bd) != Gdiplus::Ok) return nullptr;
 
     // 叠加全部标注（自动裁剪在选区范围内）
     Gdiplus::Graphics g(bmp.get());
-    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-    g.SetClip(Gdiplus::Rect(0, 0, w, h));
+    if (g.GetLastStatus() != Gdiplus::Ok ||
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias) != Gdiplus::Ok ||
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality) != Gdiplus::Ok ||
+        g.SetClip(Gdiplus::Rect(0, 0, w, h)) != Gdiplus::Ok) return nullptr;
     for (const auto& a : annotations) {
-        DrawAnnotation(g, a, screen, selRect.left, selRect.top);
+        if (!DrawAnnotation(g, a, screen, selRect.left, selRect.top)) return nullptr;
     }
     return bmp;
 }
@@ -922,23 +916,46 @@ inline void AddRoundedRectPath(Gdiplus::GraphicsPath& path, float x, float y, fl
 // ============================================================
 // 绘制像素级放大镜与取色器
 // ============================================================
-inline void DrawMagnifier(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
-                          POINT cursorLocal, float scale, bool rgbFormat = false) {
-    const int gridCount = 11; // 11x11 采样
-    const int cellPx = (std::max)(8, static_cast<int>(std::lround(12.0f * scale)));
+struct MagnifierLayout {
+    static constexpr int gridCount = 11;
+    RECT box{};
+    int cell{};
+    float scale{};
+};
+
+inline MagnifierLayout PlaceMagnifier(POINT cursorLocal, float scale, RECT work) {
+    constexpr int gridCount = MagnifierLayout::gridCount;
+    const int availableW = RectWidth(work) - 16, availableH = RectHeight(work) - 16;
+    if (availableW < gridCount || availableH < gridCount) return {};
+    scale = (std::min)({scale, availableW / 132.0f, availableH / 190.0f});
+    const int infoH = static_cast<int>(std::lround(58.0f * scale));
+    const int cellPx = (std::min)((std::min)(availableW, availableH - infoH) / gridCount,
+                                  static_cast<int>(std::lround(12.0f * scale)));
+    if (cellPx <= 0) return {};
     const int viewW = gridCount * cellPx;
     const int viewH = gridCount * cellPx;
-    const int infoH = static_cast<int>(std::lround(58.0f * scale));
     const int boxW = viewW;
     const int boxH = viewH + infoH;
     const int offset = static_cast<int>(20 * scale);
 
     int bx = cursorLocal.x + offset;
     int by = cursorLocal.y + offset;
-    if (bx + boxW + 8 > screen.vw) bx = cursorLocal.x - boxW - offset;
-    if (by + boxH + 8 > screen.vh) by = cursorLocal.y - boxH - offset;
-    bx = (std::max)(8, (std::min)(bx, screen.vw - boxW - 8));
-    by = (std::max)(8, (std::min)(by, screen.vh - boxH - 8));
+    if (bx + boxW + 8 > work.right) bx = cursorLocal.x - boxW - offset;
+    if (by + boxH + 8 > work.bottom) by = cursorLocal.y - boxH - offset;
+    bx = std::clamp<int>(bx, work.left + 8, work.right - boxW - 8);
+    by = std::clamp<int>(by, work.top + 8, work.bottom - boxH - 8);
+    return {{bx, by, bx + boxW, by + boxH}, cellPx, scale};
+}
+
+inline void DrawMagnifier(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
+                          POINT cursorLocal, float scale, bool rgbFormat, RECT work) {
+    const auto mag = PlaceMagnifier(cursorLocal, scale, work);
+    if (!mag.cell) return;
+    scale = mag.scale;
+    constexpr int gridCount = MagnifierLayout::gridCount;
+    const int cellPx = mag.cell, bx = mag.box.left, by = mag.box.top;
+    const int boxW = RectWidth(mag.box), boxH = RectHeight(mag.box);
+    const int viewW = boxW, viewH = boxW, infoH = boxH - viewH;
 
     // 外框阴影
     Gdiplus::SolidBrush shadowBr(Gdiplus::Color(110, 0, 0, 0));
@@ -948,13 +965,11 @@ inline void DrawMagnifier(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
     auto prevMode = g.GetSmoothingMode();
     g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
     int half = gridCount / 2;
+    Gdiplus::SolidBrush cellBr(Gdiplus::Color(255, 0, 0, 0));
     for (int gy = 0; gy < gridCount; ++gy) {
         for (int gx = 0; gx < gridCount; ++gx) {
             uint32_t px = screen.GetPixelSafe(cursorLocal.x + gx - half, cursorLocal.y + gy - half);
-            Gdiplus::SolidBrush cellBr(Gdiplus::Color(255,
-                                                      static_cast<BYTE>((px >> 16) & 0xFF),
-                                                      static_cast<BYTE>((px >> 8) & 0xFF),
-                                                      static_cast<BYTE>(px & 0xFF)));
+            cellBr.SetColor(Gdiplus::Color(px | 0xFF000000u));
             g.FillRectangle(&cellBr, bx + gx * cellPx, by + gy * cellPx, cellPx, cellPx);
         }
     }

@@ -8,7 +8,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-An **open-source, ~365 KB single-file** Windows screenshot tool written in pure C++17 and native Windows APIs (Win32 / GDI+ / DWM), with **zero third-party DLL dependencies**.  
+SnapTool is an open-source Windows screenshot tool built with C++17 and native Windows APIs (Win32 / GDI+ / DWM). It ships as a **single executable of about 0.4 MiB with no third-party DLL dependencies**.
 Smart window capture, scrolling long screenshots, native offline OCR, rich annotations, and desktop pinning — all in one portable executable ready to run out of the box.
 
 ## Download
@@ -16,7 +16,7 @@ Smart window capture, scrolling long screenshots, native offline OCR, rich annot
 - **Direct Download**: [SnapTool.exe (Latest Release)](https://github.com/AnxiangLemon/SnapTool/releases/latest/download/SnapTool.exe)
 - **All Releases & Changelogs**: [GitHub Releases](https://github.com/AnxiangLemon/SnapTool/releases)
 
-> Single portable `.exe` (~365 KB), no installation required. Recommended on Windows 10 / 11 x64 (compatible with Windows 7 / Server with native OCR silently disabled).
+> Run the portable `.exe` directly. We recommend Windows 10 / 11 x64. SnapTool also supports Windows 7 / Server and hides the OCR controls on systems without native OCR support.
 
 ## Demo
 
@@ -30,7 +30,9 @@ Smart window capture, scrolling long screenshots, native offline OCR, rich annot
 
 ## Features
 
-- **Smart Window Detection & Precision Selection**: Automatically highlights visible windows via DWM on hover; click to select a window or drag to capture any region (hold `Shift` for a 1:1 square). Supports 8 resize handles, arrow-key nudging, multi-monitor setups, and Per-Monitor DPI V2 scaling.
+- **Window selection** highlights visible windows on hover using DWM. Click a window or drag to capture any region. Hold `Shift` for a square and fine-tune the selection with eight handles or the arrow keys.
+- **Multi-monitor toolbars** scale to the display containing most of the selection (Per-Monitor DPI V2). When space runs out below, both bars move together above, beside, or inside the selection. Buttons wrap on narrow screens. Moving between displays preserves annotation text size.
+- **HDR capture** uses tone mapping on supported HDR displays to reduce overexposure in regular and scrolling screenshots while preserving SDR regions.
 - **Scrolling Long Screenshot**: Press `L` or click the scroll-capture button after selecting a region. Powered by a **pure C++ zero-dependency stitching engine** supporting both manual mouse-wheel scrolling and one-click auto-scroll (auto-stops at the bottom), automatic sticky header/footer removal, and live side preview.
 - **Native Offline OCR (Windows 10/11)**: Press `O` or click the OCR button (also available in pin window right-click menu) to recognize text offline using Windows built-in `Windows.Media.Ocr` and copy directly to clipboard. Dynamically loaded via `combase.dll` so older systems (Windows 7 / Windows Server) degrade silently without missing-DLL errors.
 - **Paste as Image or PNG File**: Copying a screenshot writes both `CF_DIB` bitmap data and `CF_HDROP` file paths (auto-managed in `%TEMP%\SnapTool\`, rolling last 10 files) — paste directly as an image in chat/documents, or right-click **Paste** as a `.png` file on the Desktop / File Explorer.
@@ -51,7 +53,7 @@ Smart window capture, scrolling long screenshots, native offline OCR, rich annot
 | Editing | `O` | Recognize text via native offline OCR (Win10/11) |
 | Editing | `T` | Pin selection to desktop |
 | Editing | `Ctrl + S` / `Ctrl + Shift + S` | Save As (remembers last folder) / Quick Save to last folder |
-| Editing | `Ctrl + Z` / `Ctrl + Y` | Undo / Redo annotation |
+| Editing | `Ctrl + Z` / `Ctrl + Y` or `Ctrl + Shift + Z` | Undo / Redo annotation |
 | Editing | Hold `Shift` while drawing | Lock square / circle / 45°-snapped arrow |
 | Editing | Arrow keys / `Shift + Arrow` | Nudge selection by 1px / 10px |
 | Editing | Right-click / `Esc` | Right-click resets selection; right-click (no selection) or `Esc` exits |
@@ -62,13 +64,18 @@ Smart window capture, scrolling long screenshots, native offline OCR, rich annot
 
 ## Build from Source
 
-### Option 1: MinGW-w64 (Recommended, single ~365 KB `.exe`)
+### Build with MinGW-w64 (recommended)
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -RunSelfTest
+powershell -ExecutionPolicy Bypass -File .\tests\run.ps1
 ```
 
-### Option 2: CMake (MinGW / MSVC)
+`-RunSelfTest` uses synthetic images. The second command builds and runs the standalone regression tests. Both leave the clipboard intact. The build uses `-Oz` when available and falls back to `-Os`. File size varies with the toolchain.
+
+**Use `-RunDesktopSelfTest` only in a dedicated test environment.** It captures the desktop, opens a pin window, and overwrites the clipboard.
+
+### Build with CMake (MinGW / MSVC)
 
 ```powershell
 cmake -B build
@@ -82,12 +89,15 @@ cmake --build build --config Release
 ```text
 ├── src/
 │   ├── common.h          # Virtual screen capture, DWM window enumeration, clipboard & file saving
+│   ├── hdr_capture.h     # HDR capture and tone mapping
+│   ├── overlay_layout.h  # Per-monitor toolbar placement, wrapping and button geometry
 │   ├── ocr.h             # Dynamically loaded Windows 10/11 native offline OCR (Win7/Server safe)
 │   ├── renderer.h        # GDI+ annotation rendering, pixel mosaic, magnifier & vector toolbar icons
 │   ├── pin_window.h      # Always-on-top pin window (zoom, opacity, click-through, OCR)
 │   ├── scroll_capture.h  # Pure C++ vertical long-screenshot stitching engine & live preview
 │   ├── capture_overlay.h # Full-screen double-buffered capture overlay & interaction state machine
 │   └── main.cpp          # Entry point, tray menu, custom hotkey recorder, config & self-test
+├── tests/                # Standalone regression tests and run.ps1
 ├── .github/workflows/
 │   └── build.yml         # GitHub Actions CI & automated Release publishing
 ├── build.ps1             # One-click PowerShell build script
