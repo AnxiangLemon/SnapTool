@@ -234,13 +234,15 @@ private:
         return DragMode::None;
     }
 
-    int HitTestAnyAnnotation(POINT pt) const {
-        if (m_phase != Phase::Editing) return -1;
+    // 仅当前工具的同类型标注可编辑；马赛克的涂抹和矩形框选分别命中。
+    // 未启用工具时不选择标注，只保留截图选区操作。
+    int HitTestEditableAnnotation(POINT pt) const {
+        if (m_phase != Phase::Editing || m_tool == ToolType::None) return -1;
         for (int i = static_cast<int>(m_annotations.size()) - 1; i >= 0; --i) {
             if (i == m_editingTextAnnIdx) continue;
-            if (HitTestAnnotationBody(m_annotations[i], pt, m_scale)) {
-                return i;
-            }
+            const auto& a = m_annotations[i];
+            if (a.type != m_tool || (m_tool == ToolType::Mosaic && a.mosaicMode != m_mosaicMode)) continue;
+            if (HitTestAnnotationBody(a, pt, m_scale)) return i;
         }
         return -1;
     }
@@ -762,6 +764,8 @@ private:
         auto toggleTool = [&](ToolType t) {
             CommitTextEdit();
             m_selectedAnnIdx = -1;
+            m_hoverAnnIdx = -1;
+            m_hoverAnnHandle = AnnHandle::None;
             m_tool = (m_tool == t) ? ToolType::None : t;
             Redraw();
         };
@@ -1330,7 +1334,7 @@ private:
                                 SetCursor(GetCursorForDragMode(borderDm));
                                 return TRUE;
                             }
-                            if (HitTestAnyAnnotation(m_cursorLocal) >= 0) {
+                            if (HitTestEditableAnnotation(m_cursorLocal) >= 0) {
                                 SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
                                 return TRUE;
                             }
@@ -1472,7 +1476,7 @@ private:
                         CommitTextEdit();
                         Redraw();
                         if (m_tool == ToolType::Text && PointInRect(pt, m_selRect)) {
-                            int hitIdx = HitTestAnyAnnotation(pt);
+                            int hitIdx = HitTestEditableAnnotation(pt);
                             if (hitIdx < 0) {
                                 BeginTextEdit(pt);
                             }
@@ -1505,8 +1509,8 @@ private:
                         return 0;
                     }
 
-                    // 3. 命中已有标注本体：选中并立即进入拖动模式（参考微信截图手感）
-                    int hitAnn = HitTestAnyAnnotation(pt);
+                    // 3. 命中当前允许编辑的标注时，选中并进入拖动模式。
+                    int hitAnn = HitTestEditableAnnotation(pt);
                     if (hitAnn >= 0) {
                         m_selectedAnnIdx = hitAnn;
                         SyncSubBarFromAnnotation(m_annotations[hitAnn]);
@@ -1832,7 +1836,7 @@ private:
                             m_hoverAnnHandle = HitTestAnnotationHandle(m_annotations[m_selectedAnnIdx], pt, m_scale);
                         }
                         if (m_hoverAnnHandle == AnnHandle::None && HitTestSelectionBorder(pt) == DragMode::None) {
-                            m_hoverAnnIdx = HitTestAnyAnnotation(pt);
+                            m_hoverAnnIdx = HitTestEditableAnnotation(pt);
                         }
                     }
                     if (prevBtn != m_hoverBtnIdx || prevCol != m_hoverColorIdx || prevSz != m_hoverSizeIdx ||
@@ -1950,7 +1954,7 @@ private:
                 if (m_phase == Phase::Editing && !m_textEdit &&
                     !PointInRect(pt, m_toolbarRect) && !PointInRect(pt, m_subBarRect)) {
                     // 双击已有文字标注：重新进入编辑态修改文字
-                    int hitAnn = HitTestAnyAnnotation(pt);
+                    int hitAnn = HitTestEditableAnnotation(pt);
                     if (hitAnn >= 0) {
                         if (m_annotations[hitAnn].type == ToolType::Text) {
                             m_selectedAnnIdx = hitAnn;
@@ -2008,6 +2012,11 @@ private:
                     m_annDragMoved = false;
                     m_annDragOrig = {};
                     m_pressedToolbarBtn = -1;
+                    // 右键重选时终止尚未松开左键的绘制或选区拖动，避免旧笔迹再次提交。
+                    m_isDrawing = false;
+                    m_currentDraw = {};
+                    m_dragMode = DragMode::None;
+                    if (GetCapture() == m_hwnd) ReleaseCapture();
                     UpdateHoverWindow(m_cursorLocal);
                     Redraw();
                     return 0;

@@ -3,9 +3,11 @@
 #include <functional>
 // 模拟 ReleaseCapture 同步发送 WM_CAPTURECHANGED，不接管真实鼠标。
 static std::function<void()> onRelease;
+#define SetCapture(hwnd) (static_cast<void>(hwnd))
 #define ReleaseCapture() do { if (onRelease) onRelease(); } while (false)
 #include "../src/capture_overlay.h"
 #undef ReleaseCapture
+#undef SetCapture
 #include <cassert>
 
 namespace snap {
@@ -175,6 +177,213 @@ struct OverlayTest {
         assert(o.m_phase == CaptureOverlay::Phase::Editing && EqualRect(&o.m_selRect, &clicked));
     }
 
+    // 异类工具应能在已有马赛克上开始绘制；切回马赛克工具后可以拖动、撤销。
+    static void CheckAnnotationToolPriority() {
+        for (auto style : {MosaicStyle::Pixelate, MosaicStyle::Blur}) {
+            for (auto tool : {ToolbarAction::ToolPen, ToolbarAction::ToolHighlight,
+                              ToolbarAction::ToolArrow, ToolbarAction::ToolRect,
+                              ToolbarAction::ToolEllipse, ToolbarAction::ToolStep}) {
+                CaptureOverlay o(GetModuleHandleW(nullptr));
+                o.m_phase = CaptureOverlay::Phase::Editing;
+                o.m_screen.vw = 900;
+                o.m_screen.vh = 700;
+                o.m_selRect = {20, 20, 880, 680};
+                o.m_scale = 1.f;
+                auto mouse = [&](UINT msg, POINT pt) {
+                    o.HandleMessage(msg, msg == WM_LBUTTONUP ? 0 : MK_LBUTTON,
+                                    MAKELPARAM(pt.x, pt.y));
+                };
+                auto drag = [&](POINT start, POINT end) {
+                    mouse(WM_LBUTTONDOWN, start);
+                    mouse(WM_MOUSEMOVE, end);
+                    mouse(WM_LBUTTONUP, end);
+                };
+                onRelease = [&] { o.HandleMessage(WM_CAPTURECHANGED, 0, 0); };
+                o.HandleToolbarClick(ToolbarAction::ToolMosaic);
+                o.m_mosaicMode = MosaicMode::Rect;
+                o.m_mosaicStyle = style;
+                drag({100, 100}, {400, 400});
+                assert(o.m_annotations.size() == 1 && o.m_selectedAnnIdx == 0);
+                const auto original = o.m_annotations[0];
+                o.HandleToolbarClick(tool);
+                const auto active = o.m_tool;
+                assert(o.m_selectedAnnIdx == -1);
+                const POINT start{210, 210};
+                assert(HitTestAnnotationBody(original, start, o.m_scale));
+                mouse(WM_MOUSEMOVE, start);
+                assert(o.m_hoverAnnIdx == -1);
+                mouse(WM_LBUTTONDOWN, start);
+                assert(o.m_annDragHandle == AnnHandle::None && o.m_dragMode == CaptureOverlay::DragMode::None);
+                if (active != ToolType::Step) assert(o.m_isDrawing && o.m_currentDraw.type == active);
+                mouse(WM_MOUSEMOVE, {250, 250});
+                mouse(WM_LBUTTONUP, {250, 250});
+                assert(o.m_annotations.size() == 2 && o.m_annotations.back().type == active);
+                assert(o.m_annotations[0].start.x == original.start.x && o.m_annotations[0].start.y == original.start.y);
+                assert(o.m_annotations[0].end.x == original.end.x && o.m_annotations[0].end.y == original.end.y);
+                assert(o.m_annotations[0].mosaicStyle == style);
+                o.HandleToolbarClick(tool);
+                assert(o.m_tool == ToolType::None && o.HitTestEditableAnnotation({320, 320}) == -1);
+                mouse(WM_LBUTTONDOWN, {320, 320});
+                assert(o.m_dragMode == CaptureOverlay::DragMode::MoveSel && o.m_selectedAnnIdx == -1 &&
+                       o.m_annDragHandle == AnnHandle::None);
+                mouse(WM_LBUTTONUP, {320, 320});
+                o.HandleToolbarClick(ToolbarAction::ToolMosaic);
+                assert(o.HitTestEditableAnnotation({320, 320}) == 0);
+                drag({320, 320}, {335, 340});
+                assert(o.m_selectedAnnIdx == 0);
+                assert(o.m_annotations[0].start.x == original.start.x + 15 && o.m_annotations[0].start.y == original.start.y + 20);
+                o.ActionUndo();
+                assert(o.m_annotations.size() == 2 && o.m_annotations[0].start.x == original.start.x);
+                onRelease = {};
+            }
+        }
+    }
+
+    // 对全部标注类型进行同类命中、异类过滤、关闭工具和层级顺序校验。
+    static void CheckAnnotationTypeFilter() {
+        CaptureOverlay o(GetModuleHandleW(nullptr));
+        o.m_phase = CaptureOverlay::Phase::Editing;
+        o.m_scale = 1.f;
+        const ToolType tools[] = {ToolType::None, ToolType::Rect, ToolType::Ellipse, ToolType::Arrow,
+                                  ToolType::Pen, ToolType::Highlight, ToolType::Mosaic,
+                                  ToolType::Step, ToolType::Text};
+        for (auto type : tools) {
+            if (type == ToolType::None) continue;
+            for (auto mode : {MosaicMode::Brush, MosaicMode::Rect}) {
+                if (type != ToolType::Mosaic && mode == MosaicMode::Rect) continue;
+                for (auto style : {MosaicStyle::Pixelate, MosaicStyle::Blur}) {
+                    if (type != ToolType::Mosaic && style == MosaicStyle::Blur) continue;
+                    Annotation a;
+                    a.type = type;
+                    a.mosaicMode = mode;
+                    a.mosaicStyle = style;
+                    a.start = {100, 100};
+                    a.end = {400, 400};
+                    a.points = {{100, 100}, {400, 400}};
+                    a.fontSize = kFontPresets[1];
+                    a.text = L"Text";
+                    POINT pt{110, 110};
+                    if (type == ToolType::Rect || type == ToolType::Ellipse) pt = {250, 100};
+                    assert(HitTestAnnotationBody(a, pt, o.m_scale));
+                    // 上层相同类型优先；上层异类标注即使命中，也不能阻挡下层同类。
+                    Annotation other = a;
+                    other.type = type == ToolType::Step ? ToolType::Pen : ToolType::Step;
+                    other.start = pt;
+                    other.points = {pt};
+                    assert(HitTestAnnotationBody(other, pt, o.m_scale));
+                    o.m_annotations = {a, a, other};
+                    for (auto tool : tools) {
+                        o.m_tool = tool;
+                        for (auto activeMode : {MosaicMode::Brush, MosaicMode::Rect}) {
+                            o.m_mosaicMode = activeMode;
+                            int expected = -1;
+                            if (tool == other.type) expected = 2;
+                            else if (tool == type && (type != ToolType::Mosaic || mode == activeMode)) expected = 1;
+                            assert(o.HitTestEditableAnnotation(pt) == expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 双击旧文字应进入编辑，而非新建输入框；使用隐藏父窗口，不打开截图遮罩。
+    static void CheckTextToolPriority() {
+        for (auto tool : {ToolType::None, ToolType::Text, ToolType::Pen}) {
+            CaptureOverlay o(GetModuleHandleW(nullptr));
+            o.m_hwnd = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 900, 700,
+                                       nullptr, nullptr, o.m_hInst, nullptr);
+            assert(o.m_hwnd);
+            o.m_phase = CaptureOverlay::Phase::Editing;
+            o.m_screen.vw = 900;
+            o.m_screen.vh = 700;
+            o.m_selRect = {20, 20, 880, 680};
+            o.m_scale = o.m_textScale = 1.f;
+            Annotation text;
+            text.type = ToolType::Text;
+            text.fontSize = kFontPresets[1];
+            text.start = {200, 200};
+            text.text = L"Original text";
+            o.m_annotations = {text};
+            o.m_tool = tool;
+            const POINT pt{210, 210};
+            assert(HitTestAnnotationBody(text, pt, o.m_scale));
+            const LPARAM pos = MAKELPARAM(pt.x, pt.y);
+            onRelease = [&] { o.HandleMessage(WM_CAPTURECHANGED, 0, 0); };
+            o.HandleMessage(WM_LBUTTONDOWN, MK_LBUTTON, pos);
+            if (tool == ToolType::None) {
+                assert(!o.m_textEdit && o.m_selectedAnnIdx == -1 && o.m_annDragHandle == AnnHandle::None &&
+                       o.m_dragMode == CaptureOverlay::DragMode::MoveSel);
+                o.HandleMessage(WM_LBUTTONUP, 0, pos);
+                assert(o.m_annotations.size() == 1 && o.m_annotations[0].text == text.text);
+            } else if (tool == ToolType::Pen) {
+                assert(o.m_isDrawing && !o.m_textEdit && o.m_annDragHandle == AnnHandle::None);
+                o.HandleMessage(WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(250, 250));
+                o.HandleMessage(WM_LBUTTONUP, 0, MAKELPARAM(250, 250));
+                assert(o.m_annotations.size() == 2 && o.m_annotations[0].text == text.text);
+            } else {
+                assert(!o.m_textEdit && o.m_selectedAnnIdx == 0);
+                o.HandleMessage(WM_LBUTTONUP, 0, pos);
+                o.HandleMessage(WM_LBUTTONDBLCLK, MK_LBUTTON, pos);
+                assert(o.m_textEdit && o.m_editingTextAnnIdx == 0);
+                assert(SetWindowTextW(o.m_textEdit, L"Edited text"));
+                o.CommitTextEdit();
+                assert(!o.m_textEdit && o.m_annotations.size() == 1 && o.m_annotations[0].text == L"Edited text");
+                o.ActionUndo();
+                assert(o.m_annotations.size() == 1 && o.m_annotations[0].text == text.text);
+                if (tool == ToolType::Text) {
+                    Annotation mosaic;
+                    mosaic.type = ToolType::Mosaic;
+                    mosaic.mosaicMode = MosaicMode::Rect;
+                    mosaic.start = {350, 350};
+                    mosaic.end = {500, 500};
+                    o.m_annotations.push_back(mosaic);
+                    o.HandleMessage(WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(400, 400));
+                    assert(o.m_textEdit && o.m_editingTextAnnIdx == -1);
+                    assert(SetWindowTextW(o.m_textEdit, L"Over mosaic"));
+                    o.CommitTextEdit();
+                    assert(o.m_annotations.size() == 3 && o.m_annotations[1].type == ToolType::Mosaic &&
+                           o.m_annotations[1].start.x == 350 && o.m_annotations.back().text == L"Over mosaic");
+                }
+            }
+            onRelease = {};
+        }
+    }
+
+    // 按住左键绘制时右键重选，延迟的左键松开不能提交已经取消的标注。
+    static void CheckCancelDrawing() {
+        for (auto tool : {ToolType::Mosaic, ToolType::Pen, ToolType::Rect}) {
+            CaptureOverlay o(GetModuleHandleW(nullptr));
+            o.m_phase = CaptureOverlay::Phase::Editing;
+            o.m_screen.vw = 900;
+            o.m_screen.vh = 700;
+            o.m_selRect = {20, 20, 880, 680};
+            o.m_scale = 1.f;
+            o.m_tool = tool;
+            o.m_mosaicMode = MosaicMode::Rect;
+            auto mouse = [&](UINT msg, WPARAM flags, int x, int y) {
+                o.HandleMessage(msg, flags, MAKELPARAM(x, y));
+            };
+            onRelease = [&] { o.HandleMessage(WM_CAPTURECHANGED, 0, 0); };
+            mouse(WM_LBUTTONDOWN, MK_LBUTTON, 180, 180);
+            mouse(WM_MOUSEMOVE, MK_LBUTTON, 300, 300);
+            assert(o.m_isDrawing);
+            mouse(WM_RBUTTONDOWN, MK_LBUTTON | MK_RBUTTON, 300, 300);
+            mouse(WM_RBUTTONUP, MK_LBUTTON, 300, 300);
+            assert(o.m_phase == CaptureOverlay::Phase::Hovering && o.m_tool == ToolType::None &&
+                   !o.m_isDrawing && o.m_currentDraw.type == ToolType::None &&
+                   o.m_dragMode == CaptureOverlay::DragMode::None && o.m_selectedAnnIdx == -1);
+            mouse(WM_LBUTTONUP, 0, 300, 300);
+            assert(o.m_annotations.empty() && o.m_undoStack.empty());
+            mouse(WM_LBUTTONDOWN, MK_LBUTTON, 50, 50);
+            mouse(WM_MOUSEMOVE, MK_LBUTTON, 500, 500);
+            mouse(WM_LBUTTONUP, 0, 500, 500);
+            assert(o.m_phase == CaptureOverlay::Phase::Editing && o.m_tool == ToolType::None &&
+                   o.m_annotations.empty() && o.m_selectedAnnIdx == -1);
+            onRelease = {};
+        }
+    }
+
     static BOOL CALLBACK CheckMonitor(HMONITOR monitor, HDC, RECT*, LPARAM data) {
         auto& overlay = *reinterpret_cast<CaptureOverlay*>(data);
         MONITORINFO mi{};
@@ -211,6 +420,10 @@ struct OverlayTest {
 
     static void Run() {
         CheckPaint();
+        CheckAnnotationToolPriority();
+        CheckAnnotationTypeFilter();
+        CheckTextToolPriority();
+        CheckCancelDrawing();
         CaptureOverlay overlay(GetModuleHandleW(nullptr));
         overlay.m_textScale = 2.f;
         overlay.m_screen.vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
