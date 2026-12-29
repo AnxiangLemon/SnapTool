@@ -48,7 +48,9 @@ Smart window capture, scrolling long screenshots, native offline OCR, rich annot
 | Global | `Ctrl + Alt + A` (customizable) | Start capture (configure presets or record custom hotkey in tray menu) |
 | Hovering | `C` / `Shift` | Copy pixel color / Toggle `HEX` & `RGB` format |
 | Selecting | Hold `Shift` + Drag | Constrain selection to 1:1 square |
-| Editing | `Enter` / Double-click / `Ctrl + C` | Finish and copy (supports pasting as image or `.png` file) |
+| Editing | `Enter` / `Ctrl + C` | Finish and copy (supports pasting as image or `.png` file) |
+| No drawing tool selected | Drag an annotation / Double-click existing text | Move the annotation / Edit the text |
+| No drawing tool selected | Drag / Double-click a blank area inside the selection | Move the selection / Finish and copy |
 | Editing | `L` | Enter scrolling long screenshot mode |
 | Editing | `O` | Recognize text via native offline OCR (Win10/11) |
 | Editing | `T` | Pin selection to desktop |

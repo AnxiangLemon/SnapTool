@@ -1,12 +1,21 @@
 // 只读取显示器布局。所有绘制都在内存位图中进行，不打开截图遮罩。
 #include "../src/scroll_capture.h"
 #include <functional>
-// 模拟 ReleaseCapture 同步发送 WM_CAPTURECHANGED，不接管真实鼠标。
+// 模拟鼠标捕获与释放，隔离前台输入和剪贴板。
 static std::function<void()> onRelease;
+static int copyCalls;
 #define SetCapture(hwnd) (static_cast<void>(hwnd))
+#define GetCapture() nullptr
 #define ReleaseCapture() do { if (onRelease) onRelease(); } while (false)
+#define GetKeyState(key) 0
+#define SetFocus(hwnd) (static_cast<void>(hwnd))
+#define CopyGdipBitmapToClipboard(hwnd, bmp) (++copyCalls, (bmp) != nullptr)
 #include "../src/capture_overlay.h"
+#undef CopyGdipBitmapToClipboard
+#undef SetFocus
+#undef GetKeyState
 #undef ReleaseCapture
+#undef GetCapture
 #undef SetCapture
 #include <cassert>
 
@@ -222,10 +231,12 @@ struct OverlayTest {
                 assert(o.m_annotations[0].end.x == original.end.x && o.m_annotations[0].end.y == original.end.y);
                 assert(o.m_annotations[0].mosaicStyle == style);
                 o.HandleToolbarClick(tool);
-                assert(o.m_tool == ToolType::None && o.HitTestEditableAnnotation({320, 320}) == -1);
+                assert(o.m_tool == ToolType::None && o.HitTestEditableAnnotation({320, 320}) == 0);
+                mouse(WM_MOUSEMOVE, {320, 320});
+                assert(o.m_hoverAnnIdx == 0);
                 mouse(WM_LBUTTONDOWN, {320, 320});
-                assert(o.m_dragMode == CaptureOverlay::DragMode::MoveSel && o.m_selectedAnnIdx == -1 &&
-                       o.m_annDragHandle == AnnHandle::None);
+                assert(o.m_dragMode == CaptureOverlay::DragMode::None && o.m_selectedAnnIdx == 0 &&
+                       o.m_annDragHandle == AnnHandle::Move);
                 mouse(WM_LBUTTONUP, {320, 320});
                 o.HandleToolbarClick(ToolbarAction::ToolMosaic);
                 assert(o.HitTestEditableAnnotation({320, 320}) == 0);
@@ -265,6 +276,10 @@ struct OverlayTest {
                     POINT pt{110, 110};
                     if (type == ToolType::Rect || type == ToolType::Ellipse) pt = {250, 100};
                     assert(HitTestAnnotationBody(a, pt, o.m_scale));
+                    o.m_tool = ToolType::None;
+                    o.m_mosaicMode = mode == MosaicMode::Brush ? MosaicMode::Rect : MosaicMode::Brush;
+                    o.m_annotations = {a};
+                    assert(o.HitTestEditableAnnotation(pt) == 0);
                     // 上层相同类型优先；上层异类标注即使命中，也不能阻挡下层同类。
                     Annotation other = a;
                     other.type = type == ToolType::Step ? ToolType::Pen : ToolType::Step;
@@ -277,7 +292,7 @@ struct OverlayTest {
                         for (auto activeMode : {MosaicMode::Brush, MosaicMode::Rect}) {
                             o.m_mosaicMode = activeMode;
                             int expected = -1;
-                            if (tool == other.type) expected = 2;
+                            if (tool == ToolType::None || tool == other.type) expected = 2;
                             else if (tool == type && (type != ToolType::Mosaic || mode == activeMode)) expected = 1;
                             assert(o.HitTestEditableAnnotation(pt) == expected);
                         }
@@ -311,12 +326,7 @@ struct OverlayTest {
             const LPARAM pos = MAKELPARAM(pt.x, pt.y);
             onRelease = [&] { o.HandleMessage(WM_CAPTURECHANGED, 0, 0); };
             o.HandleMessage(WM_LBUTTONDOWN, MK_LBUTTON, pos);
-            if (tool == ToolType::None) {
-                assert(!o.m_textEdit && o.m_selectedAnnIdx == -1 && o.m_annDragHandle == AnnHandle::None &&
-                       o.m_dragMode == CaptureOverlay::DragMode::MoveSel);
-                o.HandleMessage(WM_LBUTTONUP, 0, pos);
-                assert(o.m_annotations.size() == 1 && o.m_annotations[0].text == text.text);
-            } else if (tool == ToolType::Pen) {
+            if (tool == ToolType::Pen) {
                 assert(o.m_isDrawing && !o.m_textEdit && o.m_annDragHandle == AnnHandle::None);
                 o.HandleMessage(WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(250, 250));
                 o.HandleMessage(WM_LBUTTONUP, 0, MAKELPARAM(250, 250));
@@ -326,6 +336,7 @@ struct OverlayTest {
                 o.HandleMessage(WM_LBUTTONUP, 0, pos);
                 o.HandleMessage(WM_LBUTTONDBLCLK, MK_LBUTTON, pos);
                 assert(o.m_textEdit && o.m_editingTextAnnIdx == 0);
+                assert(o.HitTestEditableAnnotation(pt) == -1);
                 assert(SetWindowTextW(o.m_textEdit, L"Edited text"));
                 o.CommitTextEdit();
                 assert(!o.m_textEdit && o.m_annotations.size() == 1 && o.m_annotations[0].text == L"Edited text");
@@ -348,6 +359,68 @@ struct OverlayTest {
             }
             onRelease = {};
         }
+    }
+
+    // 关闭工具时，在标注上移动或缩放，在空白处拖动或双击完成截图。
+    static void CheckNoToolGestures() {
+        constexpr int w = 500, h = 400;
+        std::vector<uint32_t> pixels(w * h, 0xff123456u);
+        CaptureOverlay o(GetModuleHandleW(nullptr));
+        o.m_phase = CaptureOverlay::Phase::Editing;
+        o.m_screen.vw = w;
+        o.m_screen.vh = h;
+        o.m_screen.pixels = pixels.data();
+        const RECT initial{20, 20, 460, 360};
+        o.m_selRect = initial;
+        Annotation mosaic;
+        mosaic.type = ToolType::Mosaic;
+        mosaic.mosaicMode = MosaicMode::Rect;
+        mosaic.start = {100, 100};
+        mosaic.end = {250, 250};
+        o.m_annotations = {mosaic};
+        onRelease = [&] { o.HandleMessage(WM_CAPTURECHANGED, 0, 0); };
+        auto mouse = [&](UINT msg, int x, int y) {
+            o.HandleMessage(msg, msg == WM_LBUTTONUP ? 0 : MK_LBUTTON, MAKELPARAM(x, y));
+        };
+        mouse(WM_LBUTTONDOWN, 150, 150);
+        mouse(WM_LBUTTONUP, 150, 150);
+        mouse(WM_LBUTTONDBLCLK, 150, 150);
+        assert(!copyCalls && o.m_selectedAnnIdx == 0 && o.m_annDragHandle == AnnHandle::Move);
+        mouse(WM_MOUSEMOVE, 165, 160);
+        mouse(WM_LBUTTONUP, 165, 160);
+        assert(o.m_annotations[0].start.x == 115 && o.m_annotations[0].start.y == 110);
+        mouse(WM_LBUTTONDOWN, 265, 260);
+        assert(o.m_annDragHandle == AnnHandle::BR);
+        mouse(WM_MOUSEMOVE, 285, 290);
+        mouse(WM_LBUTTONUP, 285, 290);
+        assert(o.m_annotations[0].end.x == 285 && o.m_annotations[0].end.y == 290);
+        assert(EqualRect(&o.m_selRect, &initial));
+
+        // 椭圆的角手柄在轮廓外，双击也要保留缩放操作。
+        Annotation ellipse;
+        ellipse.type = ToolType::Ellipse;
+        ellipse.start = {300, 200};
+        ellipse.end = {430, 330};
+        o.m_annotations.push_back(ellipse);
+        mouse(WM_LBUTTONDOWN, 365, 200);
+        mouse(WM_LBUTTONUP, 365, 200);
+        assert(o.m_selectedAnnIdx == 1 && o.HitTestEditableAnnotation(ellipse.start) == -1);
+        mouse(WM_LBUTTONDOWN, 300, 200);
+        mouse(WM_LBUTTONUP, 300, 200);
+        mouse(WM_LBUTTONDBLCLK, 300, 200);
+        assert(!copyCalls && o.m_annDragHandle == AnnHandle::TL);
+        mouse(WM_LBUTTONUP, 300, 200);
+
+        mouse(WM_LBUTTONDOWN, 350, 150);
+        assert(o.m_selectedAnnIdx == -1 && o.m_dragMode == CaptureOverlay::DragMode::MoveSel);
+        mouse(WM_MOUSEMOVE, 360, 155);
+        mouse(WM_LBUTTONUP, 360, 155);
+        assert(o.m_selRect.left == initial.left + 10 && o.m_selRect.top == initial.top + 5);
+        mouse(WM_LBUTTONDOWN, 350, 150);
+        mouse(WM_LBUTTONUP, 350, 150);
+        mouse(WM_LBUTTONDBLCLK, 350, 150);
+        assert(copyCalls == 1 && !o.m_screen.HasPixels());
+        onRelease = {};
     }
 
     // 按住左键绘制时右键重选，延迟的左键松开不能提交已经取消的标注。
@@ -423,6 +496,7 @@ struct OverlayTest {
         CheckAnnotationToolPriority();
         CheckAnnotationTypeFilter();
         CheckTextToolPriority();
+        CheckNoToolGestures();
         CheckCancelDrawing();
         CaptureOverlay overlay(GetModuleHandleW(nullptr));
         overlay.m_textScale = 2.f;

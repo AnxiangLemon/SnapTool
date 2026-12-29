@@ -234,14 +234,20 @@ private:
         return DragMode::None;
     }
 
-    // 仅当前工具的同类型标注可编辑；马赛克的涂抹和矩形框选分别命中。
-    // 未启用工具时不选择标注，只保留截图选区操作。
+    AnnHandle HitTestSelectedHandle(POINT pt) const {
+        if (m_selectedAnnIdx < 0 || m_selectedAnnIdx >= static_cast<int>(m_annotations.size()))
+            return AnnHandle::None;
+        return HitTestAnnotationHandle(m_annotations[m_selectedAnnIdx], pt, m_scale);
+    }
+
+    // 未启用工具时可直接编辑最上层标注。绘图时只命中同类，避免其他标注挡住起笔。
     int HitTestEditableAnnotation(POINT pt) const {
-        if (m_phase != Phase::Editing || m_tool == ToolType::None) return -1;
+        if (m_phase != Phase::Editing) return -1;
         for (int i = static_cast<int>(m_annotations.size()) - 1; i >= 0; --i) {
             if (i == m_editingTextAnnIdx) continue;
             const auto& a = m_annotations[i];
-            if (a.type != m_tool || (m_tool == ToolType::Mosaic && a.mosaicMode != m_mosaicMode)) continue;
+            if (m_tool != ToolType::None && a.type != m_tool) continue;
+            if (m_tool == ToolType::Mosaic && a.mosaicMode != m_mosaicMode) continue;
             if (HitTestAnnotationBody(a, pt, m_scale)) return i;
         }
         return -1;
@@ -1322,12 +1328,10 @@ private:
                             return TRUE;
                         }
                         if (!m_isDrawing && !m_textEdit) {
-                            if (m_selectedAnnIdx >= 0 && m_selectedAnnIdx < static_cast<int>(m_annotations.size())) {
-                                AnnHandle ah = HitTestAnnotationHandle(m_annotations[m_selectedAnnIdx], m_cursorLocal, m_scale);
-                                if (ah != AnnHandle::None) {
-                                    SetCursor(GetCursorForAnnHandle(ah));
-                                    return TRUE;
-                                }
+                            AnnHandle ah = HitTestSelectedHandle(m_cursorLocal);
+                            if (ah != AnnHandle::None) {
+                                SetCursor(GetCursorForAnnHandle(ah));
+                                return TRUE;
                             }
                             DragMode borderDm = HitTestSelectionBorder(m_cursorLocal);
                             if (borderDm != DragMode::None) {
@@ -1485,17 +1489,15 @@ private:
                     }
 
                     // 1. 最高优先级：命中当前已选中标注的控制手柄（箭头端点 / 矩形椭圆8手柄）
-                    if (m_selectedAnnIdx >= 0 && m_selectedAnnIdx < static_cast<int>(m_annotations.size())) {
-                        AnnHandle ah = HitTestAnnotationHandle(m_annotations[m_selectedAnnIdx], pt, m_scale);
-                        if (ah != AnnHandle::None) {
-                            m_annDragHandle = ah;
-                            m_annDragStartPt = pt;
-                            m_annDragOrig = m_annotations[m_selectedAnnIdx];
-                            m_annDragMoved = false;
-                            SetCapture(m_hwnd);
-                            Redraw();
-                            return 0;
-                        }
+                    AnnHandle ah = HitTestSelectedHandle(pt);
+                    if (ah != AnnHandle::None) {
+                        m_annDragHandle = ah;
+                        m_annDragStartPt = pt;
+                        m_annDragOrig = m_annotations[m_selectedAnnIdx];
+                        m_annDragMoved = false;
+                        SetCapture(m_hwnd);
+                        Redraw();
+                        return 0;
                     }
 
                     // 2. 选区 8 个调整手柄（边框与四角）
@@ -1832,9 +1834,7 @@ private:
                             if (PointInRect(pt, m_mosaicStyleRects[i])) { m_hoverMosaicStyleIdx = i; break; }
                         }
                     } else if (!m_textEdit) {
-                        if (m_selectedAnnIdx >= 0 && m_selectedAnnIdx < static_cast<int>(m_annotations.size())) {
-                            m_hoverAnnHandle = HitTestAnnotationHandle(m_annotations[m_selectedAnnIdx], pt, m_scale);
-                        }
+                        m_hoverAnnHandle = HitTestSelectedHandle(pt);
                         if (m_hoverAnnHandle == AnnHandle::None && HitTestSelectionBorder(pt) == DragMode::None) {
                             m_hoverAnnIdx = HitTestEditableAnnotation(pt);
                         }
@@ -1953,6 +1953,9 @@ private:
                 POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
                 if (m_phase == Phase::Editing && !m_textEdit &&
                     !PointInRect(pt, m_toolbarRect) && !PointInRect(pt, m_subBarRect)) {
+                    // 椭圆的角手柄在轮廓之外，双击时也按手柄处理，避免误触发复制。
+                    if (HitTestSelectedHandle(pt) != AnnHandle::None)
+                        return HandleMessage(WM_LBUTTONDOWN, wParam, lParam);
                     // 双击已有文字标注：重新进入编辑态修改文字
                     int hitAnn = HitTestEditableAnnotation(pt);
                     if (hitAnn >= 0) {
